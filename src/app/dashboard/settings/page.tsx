@@ -267,21 +267,21 @@ export default function CompanySettingsPage() {
   };
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
+    <div className="min-h-screen bg-[#060913] text-slate-100 flex flex-col ambient-bg relative overflow-x-clip">
       <Navbar />
 
-      <main className="flex-1 max-w-4xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6">
+      <main className="flex-1 max-w-4xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6 relative z-10">
         <div className="flex items-center gap-2 text-xs text-slate-400">
-          <Link href="/dashboard" className="hover:text-white flex items-center gap-1">
+          <Link href="/dashboard" className="hover:text-purple-400 flex items-center gap-1.5 transition-colors">
             <ArrowLeft className="h-3.5 w-3.5" /> Back to Dashboard
           </Link>
-          <span>/</span>
-          <span className="text-slate-200">Company Settings</span>
+          <span className="text-slate-600">/</span>
+          <span className="text-slate-200 font-medium">Company Settings</span>
         </div>
 
-        <div className="flex items-center justify-between border-b border-slate-800 pb-5">
-          <div className="flex items-center gap-3">
-            <div className="p-2.5 rounded-xl border border-indigo-500/20 bg-indigo-500/10 text-indigo-400">
+        <div className="flex items-center justify-between border-b border-white/[0.08] pb-5">
+          <div className="flex items-center gap-3.5">
+            <div className="p-3 rounded-2xl border border-purple-500/20 bg-purple-500/10 text-purple-400 shadow-lg shadow-purple-500/5">
               <Settings className="h-6 w-6" />
             </div>
             <div>
@@ -296,30 +296,30 @@ export default function CompanySettingsPage() {
         </div>
 
         {error && (
-          <div className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-400 text-xs flex items-center gap-2">
-            <AlertCircle className="h-4 w-4 shrink-0" />
+          <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-300 text-xs flex items-center gap-2.5">
+            <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />
             <span>{error}</span>
           </div>
         )}
 
         {successMsg && (
-          <div className="p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-xs flex items-center gap-2">
-            <CheckCircle2 className="h-4 w-4 shrink-0" />
+          <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-300 text-xs flex items-center gap-2.5">
+            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
             <span>{successMsg}</span>
           </div>
         )}
 
         <form onSubmit={handleSaveAll} className="space-y-6">
           {/* Section 1: Company Profile */}
-          <Card className="p-6 border-slate-800 bg-slate-900/80 space-y-5">
-            <div className="flex items-center gap-2 border-b border-slate-800 pb-3">
-              <Building2 className="h-4 w-4 text-indigo-400" />
+          <Card className="p-6 rounded-2xl border border-white/[0.08] bg-[#0c1222]/80 backdrop-blur-xl shadow-xl space-y-5">
+            <div className="flex items-center gap-2.5 border-b border-white/[0.08] pb-3">
+              <Building2 className="h-4 w-4 text-purple-400" />
               <h2 className="text-sm font-semibold text-white">Company Profile</h2>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1">
+                <label className="block text-xs font-medium text-slate-300 mb-1.5">
                   Company / Agency Name *
                 </label>
                 <Input
@@ -471,9 +471,9 @@ export default function CompanySettingsPage() {
           </Card>
 
           {/* Section 2: Business Hours */}
-          <Card className="p-6 border-slate-800 bg-slate-900/80 space-y-5">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <div className="flex items-center gap-2">
+          <Card className="p-6 rounded-2xl border border-white/[0.08] bg-[#0c1222]/80 backdrop-blur-xl shadow-xl space-y-5">
+            <div className="flex items-center justify-between border-b border-white/[0.08] pb-3">
+              <div className="flex items-center gap-2.5">
                 <Clock className="h-4 w-4 text-amber-400" />
                 <h2 className="text-sm font-semibold text-white">Business Hours & Operating Schedule</h2>
               </div>
@@ -492,7 +492,7 @@ export default function CompanySettingsPage() {
                 return (
                   <div
                     key={key}
-                    className="flex flex-col sm:flex-row sm:items-center justify-between p-3 rounded-lg border border-slate-800/80 bg-slate-950/50 gap-2 sm:gap-4"
+                    className="flex flex-col sm:flex-row sm:items-center justify-between p-3 rounded-xl border border-white/[0.06] bg-[#070b16]/70 gap-2 sm:gap-4"
                   >
                     <div className="flex items-center gap-3 w-32">
                       <input
@@ -500,7 +500,7 @@ export default function CompanySettingsPage() {
                         id={`day-${key}`}
                         checked={dayConfig.open}
                         onChange={() => handleDayToggle(key)}
-                        className="rounded border-slate-700 bg-slate-900 text-indigo-500 focus:ring-0 focus:ring-offset-0 h-4 w-4 cursor-pointer"
+                        className="rounded border-slate-700 bg-slate-900 text-purple-500 focus:ring-0 focus:ring-offset-0 h-4 w-4 cursor-pointer"
                       />
                       <label
                         htmlFor={`day-${key}`}
@@ -518,14 +518,14 @@ export default function CompanySettingsPage() {
                           type="time"
                           value={dayConfig.openTime}
                           onChange={(e) => handleTimeChange(key, 'openTime', e.target.value)}
-                          className="h-8 w-28 bg-slate-900 border-slate-800 text-white text-xs"
+                          className="h-8 w-28 bg-[#050814] border-white/[0.08] text-white text-xs rounded-lg"
                         />
                         <span className="text-slate-500">to</span>
                         <Input
                           type="time"
                           value={dayConfig.closeTime}
                           onChange={(e) => handleTimeChange(key, 'closeTime', e.target.value)}
-                          className="h-8 w-28 bg-slate-900 border-slate-800 text-white text-xs"
+                          className="h-8 w-28 bg-[#050814] border-white/[0.08] text-white text-xs rounded-lg"
                         />
                       </div>
                     ) : (
@@ -538,21 +538,21 @@ export default function CompanySettingsPage() {
           </Card>
 
           {/* Section 3: Communication Preferences */}
-          <Card className="p-6 border-slate-800 bg-slate-900/80 space-y-5">
-            <div className="flex items-center gap-2 border-b border-slate-800 pb-3">
+          <Card className="p-6 rounded-2xl border border-white/[0.08] bg-[#0c1222]/80 backdrop-blur-xl shadow-xl space-y-5">
+            <div className="flex items-center gap-2.5 border-b border-white/[0.08] pb-3">
               <MessageSquare className="h-4 w-4 text-cyan-400" />
               <h2 className="text-sm font-semibold text-white">Communication Preferences</h2>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1">
+                <label className="block text-xs font-medium text-slate-300 mb-1.5">
                   AI Communication Tone
                 </label>
                 <select
                   value={tone}
                   onChange={(e) => setTone(e.target.value)}
-                  className="w-full h-9 rounded-md border border-slate-800 bg-slate-950/70 px-3 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                  className="w-full h-10 rounded-xl border border-white/[0.08] bg-[#070b16] px-3 text-xs text-slate-200 focus:outline-none focus:border-purple-500"
                 >
                   <option value="professional">Professional (Courteous & clear)</option>
                   <option value="warm">Warm & Welcoming (Consultative)</option>
@@ -566,13 +566,13 @@ export default function CompanySettingsPage() {
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1">
+                <label className="block text-xs font-medium text-slate-300 mb-1.5">
                   Response Timing Preference
                 </label>
                 <select
                   value={responseDelay}
                   onChange={(e) => setResponseDelay(e.target.value)}
-                  className="w-full h-9 rounded-md border border-slate-800 bg-slate-950/70 px-3 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                  className="w-full h-10 rounded-xl border border-white/[0.08] bg-[#070b16] px-3 text-xs text-slate-200 focus:outline-none focus:border-purple-500"
                 >
                   <option value="immediate">Immediate (Standard auto-reply)</option>
                   <option value="5_mins">5 minutes</option>
@@ -596,7 +596,7 @@ export default function CompanySettingsPage() {
                       id="signature-enabled-toggle"
                       checked={signatureEnabled}
                       onChange={(e) => setSignatureEnabled(e.target.checked)}
-                      className="rounded border-slate-700 bg-slate-900 text-indigo-500 focus:ring-0 focus:ring-offset-0 h-3.5 w-3.5 cursor-pointer"
+                      className="rounded border-slate-700 bg-slate-900 text-purple-500 focus:ring-0 focus:ring-offset-0 h-3.5 w-3.5 cursor-pointer"
                     />
                     <label
                       htmlFor="signature-enabled-toggle"
@@ -612,7 +612,7 @@ export default function CompanySettingsPage() {
                   value={signature}
                   onChange={(e) => setSignature(e.target.value)}
                   placeholder={`Best regards,\n${companyName || 'Team FillFlow'}\n${website || 'https://fillflow.io'}`}
-                  className="w-full rounded-md border border-slate-800 bg-slate-950/70 p-3 text-xs text-white font-sans focus:outline-none focus:border-indigo-500"
+                  className="w-full rounded-xl border border-white/[0.08] bg-[#070b16] p-3.5 text-xs text-white font-sans focus:outline-none focus:border-purple-500"
                 />
                 <p className="text-[11px] text-slate-500">
                   Company-owned email signature. Stored separately from AI knowledge.
@@ -628,7 +628,7 @@ export default function CompanySettingsPage() {
               variant="glow"
               size="sm"
               disabled={saving}
-              className="text-xs px-6 py-2"
+              className="text-xs px-6 py-2 rounded-full"
             >
               <Save className="h-3.5 w-3.5 mr-1.5" />
               {saving ? 'Saving Changes...' : 'Save Settings'}
@@ -637,8 +637,8 @@ export default function CompanySettingsPage() {
         </form>
 
         {/* Section 4: Current Account & Membership */}
-        <Card className="p-6 border-slate-800 bg-slate-900/80 space-y-4">
-          <div className="flex items-center gap-2 border-b border-slate-800 pb-3">
+        <Card className="p-6 rounded-2xl border border-white/[0.08] bg-[#0c1222]/80 backdrop-blur-xl shadow-xl space-y-4">
+          <div className="flex items-center gap-2.5 border-b border-white/[0.08] pb-3">
             <Users className="h-4 w-4 text-emerald-400" />
             <h2 className="text-sm font-semibold text-white">Your Account & Membership</h2>
           </div>
@@ -646,25 +646,25 @@ export default function CompanySettingsPage() {
           {currentUser && (
             <div className="space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
-                <div className="p-3 rounded-lg border border-slate-800 bg-slate-950/50">
+                <div className="p-3.5 rounded-xl border border-white/[0.06] bg-[#070b16]/70">
                   <div className="text-slate-400 text-[11px] mb-1">Name</div>
                   <div className="text-white font-medium">{currentUser.name}</div>
                 </div>
-                <div className="p-3 rounded-lg border border-slate-800 bg-slate-950/50">
+                <div className="p-3.5 rounded-xl border border-white/[0.06] bg-[#070b16]/70">
                   <div className="text-slate-400 text-[11px] mb-1">Email</div>
                   <div className="text-white font-mono">{currentUser.email}</div>
                 </div>
-                <div className="p-3 rounded-lg border border-slate-800 bg-slate-950/50">
+                <div className="p-3.5 rounded-xl border border-white/[0.06] bg-[#070b16]/70">
                   <div className="text-slate-400 text-[11px] mb-1">Workspace Role</div>
-                  <Badge variant={currentUser.role === 'platform_admin' ? 'purple' : 'outline'} className="text-[10px]">
+                  <Badge variant={currentUser.role === 'platform_admin' ? 'purple' : 'outline'} className="text-[10px] rounded-full">
                     {currentUser.role}
                   </Badge>
                 </div>
               </div>
 
-              <div className="pt-2 border-t border-slate-800/80 flex items-center justify-between">
+              <div className="pt-2 border-t border-white/[0.08] flex items-center justify-between">
                 <span className="text-[11px] text-slate-400">
-                  Logged in as <span className="text-white">{currentUser.name}</span>
+                  Logged in as <span className="text-white font-medium">{currentUser.name}</span>
                 </span>
                 <Button
                   type="button"
@@ -672,7 +672,7 @@ export default function CompanySettingsPage() {
                   size="sm"
                   onClick={handleLogout}
                   disabled={loggingOut}
-                  className="text-xs border-slate-700 bg-slate-950 text-slate-300 hover:text-rose-400 hover:border-rose-500/30"
+                  className="text-xs border-white/[0.1] bg-[#050814] text-slate-300 hover:text-rose-400 hover:border-rose-500/30 rounded-full"
                 >
                   <LogOut className="h-3.5 w-3.5 mr-1.5" />
                   {loggingOut ? 'Signing out...' : 'Sign out of account'}

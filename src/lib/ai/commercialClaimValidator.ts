@@ -17,6 +17,8 @@ export interface AuthoritativeCommercialContext {
   restrictedTopics?: string[];
   isCompanyEdited?: boolean;
   allowedCustomerBudgetTokens?: string[];
+  answerSummaries?: string[];
+  allowedCalculatedPriceTokens?: string[];
 }
 
 export type CommercialClaimType =
@@ -147,6 +149,66 @@ export function isValueInAuthoritativeSources(
       const normContent = normalizeAmountToken(combined);
       if (normContent.includes(normalizedClaim)) return true;
     }
+
+    // Check calculated multiples of unit rates (e.g. ₹500/kg * 2 = 1000)
+    // and combined totals with verified add-ons (e.g. ₹500/kg * 2 + ₹200 photo print = ₹1,200)
+    const numClaim = parseFloat(normalizedClaim);
+    if (!isNaN(numClaim) && numClaim > 0) {
+      const unitRates: number[] = [];
+      const fixedAmounts: number[] = [];
+
+      for (const item of verifiedKnowledge) {
+        const rateMatches = Array.from(
+          item.content.matchAll(/(?:[₹$€£]|(?:rs\.?|inr|usd)\s*)(\d+(?:,\d+)*(?:\.\d+)?)\s*(?:per|\/)\s*(?:kg|kilo|piece|unit|hour|day|user|month)/gi)
+        );
+        for (const rm of rateMatches) {
+          const unitRate = parseFloat(rm[1].replace(/,/g, ''));
+          if (unitRate > 0) unitRates.push(unitRate);
+        }
+
+        const allPriceMatches = Array.from(
+          item.content.matchAll(/(?:[₹$€£]|(?:rs\.?|inr|usd)\s*)(\d+(?:,\d+)*(?:\.\d+)?)/gi)
+        );
+        for (const pm of allPriceMatches) {
+          const amt = parseFloat(pm[1].replace(/,/g, ''));
+          if (amt > 0) fixedAmounts.push(amt);
+        }
+      }
+
+      // Check whole multiple of verified unit rate (e.g. 1000 = 2 * 500)
+      for (const unitRate of unitRates) {
+        if (numClaim % unitRate === 0) {
+          return true;
+        }
+      }
+
+      // Check combined total: (N * unitRate) + fixedAddon (e.g. 1200 = 2 * 500 + 200)
+      for (const unitRate of unitRates) {
+        for (const fixed of fixedAmounts) {
+          if (numClaim > fixed && (numClaim - fixed) % unitRate === 0) {
+            return true;
+          }
+        }
+      }
+
+      // Check sum of two verified amounts (e.g. 1000 + 200 = 1200)
+      for (const fixed1 of fixedAmounts) {
+        for (const fixed2 of fixedAmounts) {
+          if (numClaim === fixed1 + fixed2) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+
+  // 3B. Check Verified Answer Summaries (from question-level answerability evaluation)
+  if (context.answerSummaries && context.answerSummaries.length > 0) {
+    for (const ans of context.answerSummaries) {
+      if (ans.toLowerCase().includes(claimLower)) return true;
+      const normAns = normalizeAmountToken(ans);
+      if (normAns.includes(normalizedClaim)) return true;
+    }
   }
 
   // 4. Check Verified Company Context (pricingPolicy, description, services)
@@ -161,6 +223,16 @@ export function isValueInAuthoritativeSources(
   // 5. Check Customer-Stated Budget / Inquiry Tokens (when customer specifically provided their budget)
   if (context.allowedCustomerBudgetTokens && context.allowedCustomerBudgetTokens.length > 0) {
     for (const token of context.allowedCustomerBudgetTokens) {
+      const normToken = normalizeAmountToken(token);
+      if (normToken === normalizedClaim || normToken.includes(normalizedClaim) || normalizedClaim.includes(normToken)) {
+        return true;
+      }
+    }
+  }
+
+  // 6. Check Deterministically Calculated Price Tokens (from StructuredAnswerContract)
+  if (context.allowedCalculatedPriceTokens && context.allowedCalculatedPriceTokens.length > 0) {
+    for (const token of context.allowedCalculatedPriceTokens) {
       const normToken = normalizeAmountToken(token);
       if (normToken === normalizedClaim || normToken.includes(normalizedClaim) || normalizedClaim.includes(normToken)) {
         return true;

@@ -1,33 +1,10 @@
 import { NextRequest } from 'next/server';
 import { renewGmailWatchIfNeeded, renewAllExpiringWatches } from '@/lib/services/email/gmailWatchService';
+import { verifyCronAuth } from '@/lib/auth/cronAuth';
 import { successResponse, errorResponse, handleApiError } from '@/lib/api-response';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
-
-function verifyCronAuth(request: NextRequest): { authorized: boolean; error?: string; status?: number } {
-  const cronSecret = process.env.CRON_SECRET;
-  const isProduction = process.env.NODE_ENV === 'production';
-
-  if (!cronSecret) {
-    if (isProduction) {
-      console.error('[Gmail Watch Renewal] CRITICAL: CRON_SECRET is not configured in production. Failing closed.');
-      return { authorized: false, error: 'Unauthorized: CRON_SECRET is required in production.', status: 401 };
-    }
-    // In local development / test mode, allow unauthenticated access only if CRON_SECRET is not configured
-    return { authorized: true };
-  }
-
-  const authHeader = request.headers.get('authorization') || '';
-  const bearer = authHeader.startsWith('Bearer ') ? authHeader.substring(7) : '';
-  const customSecret = request.headers.get('x-cron-secret');
-
-  if (bearer !== cronSecret && customSecret !== cronSecret) {
-    return { authorized: false, error: 'Unauthorized: Invalid cron secret.', status: 401 };
-  }
-
-  return { authorized: true };
-}
 
 /**
  * POST /api/integrations/google/watch/renew

@@ -43,38 +43,38 @@ export function Features() {
   ];
 
   return (
-    <section className="py-16 md:py-24 bg-slate-950/40 border-t border-slate-800/80">
+    <section className="py-16 md:py-24 bg-[#070b16]/70 border-t border-white/[0.06] relative">
       <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
         
-        <div className="text-center max-w-3xl mx-auto space-y-4 mb-16">
-          <Badge variant="purple" className="px-3 py-1 text-xs">
+        <div className="text-center max-w-3xl mx-auto space-y-4 mb-14 md:mb-16">
+          <Badge variant="purple" className="px-3.5 py-1 text-xs shadow-sm">
             Purpose-Built Feature Suite
           </Badge>
           <h2 className="text-3xl sm:text-4xl font-bold tracking-tight text-white">
             Everything Small IT Companies Need to Scale Onboarding
           </h2>
-          <p className="text-slate-400 text-base">
+          <p className="text-slate-400 text-sm sm:text-base leading-relaxed">
             No bloated enterprise features. Just clean, high-conversion AI requirement automation.
           </p>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8">
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 sm:gap-8">
           {featureList.map((f, idx) => {
             const Icon = f.icon;
             return (
               <Card
                 key={idx}
-                className="p-6 space-y-4 border-slate-800 bg-slate-900/60 hover:bg-slate-900 hover:border-slate-700 transition-all"
+                className="p-6 space-y-4 border border-white/[0.08] bg-[#0c1222]/80 hover:bg-[#111a30]/90 hover:border-white/20 transition-all duration-200 hover:-translate-y-1 rounded-2xl shadow-xl shadow-black/30 group"
               >
                 <div className="flex items-center justify-between">
-                  <div className="p-3 rounded-xl bg-indigo-500/10 border border-indigo-500/20 text-indigo-400">
-                    <Icon className="h-6 w-6" />
+                  <div className="p-3 rounded-xl bg-indigo-500/15 border border-indigo-500/25 text-indigo-400 group-hover:scale-105 transition-transform">
+                    <Icon className="h-5 w-5" />
                   </div>
-                  <Badge variant="secondary" className="text-[11px]">
+                  <Badge variant="secondary" className="text-[11px] py-0.5 px-2.5">
                     {f.badge}
                   </Badge>
                 </div>
-                <h3 className="text-lg font-semibold text-white">{f.title}</h3>
+                <h3 className="text-base sm:text-lg font-semibold text-white tracking-tight">{f.title}</h3>
                 <p className="text-xs text-slate-400 leading-relaxed">{f.description}</p>
               </Card>
             );

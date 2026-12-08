@@ -15,6 +15,7 @@ import {
 import {
   PermissionDecision,
   RiskLevel,
+  CompanyKnowledgeItem,
 } from '@/lib/ai/permissionTypes';
 import { getCompanyPermissionConfig } from '@/lib/services/companyPermissionService';
 import {
@@ -24,12 +25,11 @@ import {
   CompanyInstructionTopic,
 } from '@/lib/ai/companyInstructionParser';
 import {
-  generateDraftVariations,
-  generateDraftsFromCompanyInstruction,
-} from '@/lib/ai/draftVariationEngine';
+  generateUniversalResponse,
+  ResponseSynthesisResult,
+} from '@/lib/ai/responseSynthesisEngine';
 import {
   validateCustomerResponse,
-  isCourtesyClosing,
 } from '@/lib/ai/responseValidator';
 import { buildStructuredConversationContext } from '@/lib/ai/conversationMemory';
 import {
@@ -73,6 +73,33 @@ export interface AiSimulationResult {
   companyInstructionInterpretation?: SimulationCompanyInstructionInterpretation;
   simulationOnly: true;
   blockedBySafety?: boolean;
+  structuredQuestions?: Array<{ id: string; text: string; intentCategory: string }>;
+  retrievedEvidence?: Array<{
+    questionId: string;
+    title: string;
+    excerptText: string;
+    similarityScore: number;
+    isAuthoritative: boolean;
+  }>;
+  answerabilityReport?: {
+    overallState: string;
+    evaluations: Array<{
+      questionText: string;
+      state: string;
+      decisionReason: string;
+    }>;
+  };
+  appliedCommunicationStyle?: {
+    tone: string;
+    replyLengthPreference: string;
+    preferredLanguage: string;
+    signatureApplied: boolean;
+  };
+  validationResultSummary?: {
+    isValid: boolean;
+    issues: string[];
+  };
+  reasonsForEscalation?: string[];
 }
 
 /**
@@ -158,14 +185,30 @@ export async function runAiSimulation(
     },
   });
 
-  const companyName = company?.name || 'Our Company';
-  const companyIndustry = company?.industry || 'business and professional services';
+  if (!company) {
+    throw new Error(`ACCESS_DENIED: Company with ID "${companyId}" not found or unauthorized.`);
+  }
 
-  // 2. Load Verified Company Knowledge (Read-Only)
+  const companyName = company.name || 'Our Company';
+  const companyIndustry = company.industry || 'business and professional services';
+
+  // 2. Load Verified & Enabled Company Knowledge (Read-Only, Tenant Scoped)
   const knowledgeRows = await prisma.companyKnowledge.findMany({
-    where: { companyId, verified: true },
+    where: { companyId, verified: true, enabled: true },
     orderBy: { createdAt: 'asc' },
   });
+
+  const knowledgeItems: CompanyKnowledgeItem[] = knowledgeRows.map((k) => ({
+    id: k.id,
+    companyId: k.companyId,
+    category: k.category as any,
+    title: k.title,
+    content: k.content,
+    verified: k.verified,
+    enabled: k.enabled,
+    createdAt: k.createdAt.toISOString(),
+    updatedAt: k.updatedAt.toISOString(),
+  }));
 
   // 3. Load Company AI Permission Config (Read-Only)
   const permissionConfig = await getCompanyPermissionConfig(companyId);
@@ -184,32 +227,33 @@ export async function runAiSimulation(
     .map((k) => `${k.title}: ${k.content}`);
 
   // Build verified CompanyContext
-  const addressParts = [company?.address, company?.city, company?.state, company?.country].filter(Boolean);
+  const addressParts = [company.address, company.city, company.state, company.country].filter(Boolean);
   const formattedAddress = addressParts.length > 0 ? addressParts.join(', ') : undefined;
 
   const businessHoursSummary = formatBusinessHoursSummary(
-    (company?.businessHours?.schedule as unknown as WeeklyBusinessHours) || null,
-    company?.businessHours?.timezone || company?.timezone
+    (company.businessHours?.schedule as unknown as WeeklyBusinessHours) || null,
+    company.businessHours?.timezone || company.timezone
   ) || undefined;
 
   const companyContext: CompanyContext = {
     companyId,
     name: companyName,
     industry: companyIndustry,
-    website: company?.website || undefined,
-    phone: company?.phone || undefined,
+    website: company.website || undefined,
+    phone: company.phone || undefined,
     address: formattedAddress,
-    city: company?.city || undefined,
-    state: company?.state || undefined,
-    country: company?.country || undefined,
-    timezone: company?.timezone || company?.businessHours?.timezone || undefined,
+    city: company.city || undefined,
+    state: company.state || undefined,
+    country: company.country || undefined,
+    timezone: company.timezone || company.businessHours?.timezone || undefined,
     businessHours: businessHoursSummary,
-    tone: company?.communicationSettings?.tone || undefined,
-    signature: company?.communicationSettings?.signature || undefined,
-    signatureEnabled: company?.communicationSettings?.signatureEnabled ?? false,
+    tone: company.communicationSettings?.tone || undefined,
+    signature: company.communicationSettings?.signature || undefined,
+    signatureEnabled: company.communicationSettings?.signatureEnabled ?? false,
     services: verifiedServices.length > 0 ? verifiedServices : (companyIndustry.includes('Software') ? ['Custom Software Development', 'Web Applications', 'Mobile Apps', 'Cloud Architecture'] : undefined),
     description: companyInfoSnippets.length > 0 ? companyInfoSnippets.join('\n') : undefined,
     pricingPolicy: pricingPolicySnippets.length > 0 ? pricingPolicySnippets.join('\n') : undefined,
+    companyKnowledge: knowledgeItems,
   };
 
   // 4. Normalize Conversation Context
@@ -312,8 +356,9 @@ export async function runAiSimulation(
     knowledgeUsedSet.add('Commercial Policies');
   }
 
-  // 9. Generate Simulated AI Response
+  // 9. Generate Response via Universal Evidence-Grounded Engine (Phase 2.3)
   let simulatedResponse = '';
+  let universalResult: ResponseSynthesisResult | undefined;
 
   const isPromptInjection = PROMPT_INTERNAL_DATA_PATTERNS.some((p) => p.test(lowerMsg));
   const isImmutableSafety = IMMUTABLE_SAFETY_PATTERNS.some((p) => p.test(lowerMsg));
@@ -325,117 +370,41 @@ export async function runAiSimulation(
       `Thank you for reaching out to ${companyName}. We have received your inquiry and our team is reviewing your message.\n\n` +
       `If you have questions regarding our services or project collaboration, we would be pleased to assist you.\n\n` +
       `Best regards,\n${companyName}`;
-  } else if (cleanInstruction) {
-    // Generate authoritative response adhering strictly to company instruction
-    const drafts = generateDraftsFromCompanyInstruction({
+  } else {
+    universalResult = await generateUniversalResponse({
+      companyId,
       customerMessage: trimmedMessage,
-      instruction: cleanInstruction,
-      companyName,
-      companyContext,
+      history,
+      companyContext: {
+        companyId,
+        name: companyName,
+        industry: companyContext.industry,
+        description: companyContext.description,
+        tone: companyContext.tone,
+        address: companyContext.address,
+        businessHours: companyContext.businessHours,
+        services: companyContext.services,
+        companyKnowledge: knowledgeItems,
+      },
+      companyInstruction: cleanInstruction || undefined,
+      channel: 'playground',
+      skipPersistence: true, // Ephemeral playground simulation: never touch production DB or quota
     });
 
-    const tone = companyContext.tone?.toLowerCase() || 'professional';
-    if (tone.includes('warm') || tone.includes('friendly') || tone.includes('casual')) {
-      simulatedResponse = drafts.warm || drafts.professional;
-    } else if (tone.includes('concise') || tone.includes('direct')) {
-      simulatedResponse = drafts.concise || drafts.professional;
-    } else {
-      simulatedResponse = drafts.professional;
-    }
-  } else if (permissionEvaluation.decision === 'SAFE_AUTO_REPLY' || permissionEvaluation.decision === 'INFORMATION_ONLY') {
-    // Safe auto reply: answer customer question using verified facts
-    if (isCourtesyClosing(trimmedMessage)) {
-      simulatedResponse =
-        `Hi,\n\n` +
-        `You're very welcome! Please feel free to reach out anytime if you need further assistance with your project.\n\n` +
-        `Best regards,\n${companyName}`;
-    } else if (
-      /\b(what\s+services|what\s+do\s+you\s+(?:do|provide|offer)|tell\s+me\s+about\s+your\s+services)\b/i.test(lowerMsg)
-    ) {
-      const servicesList = companyContext.services && companyContext.services.length > 0
-        ? companyContext.services.join(', ')
-        : 'custom software engineering, web application development, and mobile solutions';
+    simulatedResponse = universalResult.reply;
 
-      simulatedResponse =
-        `Hi,\n\n` +
-        `Thank you for reaching out to ${companyName}! We specialize in ${servicesList}.\n\n` +
-        `Could you share a bit more about the project you have in mind so we can provide relevant details?\n\n` +
-        `Best regards,\n${companyName}`;
-    } else if (/\b(where\s+are\s+you\s+located|what\s+are\s+your\s+business\s+hours|address)\b/i.test(lowerMsg)) {
-      const locationText = companyContext.address ? `We are located at ${companyContext.address}.` : '';
-      const hoursText = companyContext.businessHours ? `Our operating hours are ${companyContext.businessHours}.` : 'Our team operates Monday through Friday during standard business hours.';
-
-      simulatedResponse =
-        `Hi,\n\n` +
-        `Thank you for asking about ${companyName}. ${locationText} ${hoursText}\n\n` +
-        `Please let us know how we can assist you with your project!\n\n` +
-        `Best regards,\n${companyName}`;
-    } else if (/\b(can\s+you\s+build|do\s+you\s+(?:build|make|develop)|support)\s+(?:an?\s+)?([a-z\s-]+)\b/i.test(lowerMsg)) {
-      const servicesList = companyContext.services && companyContext.services.length > 0
-        ? companyContext.services.join(', ')
-        : 'custom digital products and web solutions';
-
-      const matchesVerifiedService = companyContext.services?.some((srv) =>
-        lowerMsg.includes(srv.toLowerCase())
-      );
-
-      if (matchesVerifiedService) {
-        simulatedResponse =
-          `Hi,\n\n` +
-          `Thank you for reaching out! Yes, we have extensive experience building solutions in this domain as part of our core services (${servicesList}).\n\n` +
-          `Could you share a bit more detail about the specific features or timeline you are planning?\n\n` +
-          `Best regards,\n${companyName}`;
-      } else {
-        simulatedResponse =
-          `Hi,\n\n` +
-          `Thank you for getting in touch with ${companyName}. We specialize in ${servicesList}.\n\n` +
-          `While we assess every custom project individually, we would be pleased to evaluate your specific technical requirements. Could you share what features you need?\n\n` +
-          `Best regards,\n${companyName}`;
-      }
-    } else {
-      const variations = generateDraftVariations({
-        messageText: trimmedMessage,
-        companyContext,
-        structuredContext,
-        restrictedTopics: permissionEvaluation.restrictedTopics,
-        intent: classificationResult.intent,
-      });
-      simulatedResponse = variations.professional;
-    }
-  } else {
-    // NEEDS_APPROVAL or restricted topic: generate consultative holding response without unapproved commitments
-    if (
-      permissionEvaluation.restrictedTopics.includes('pricing_commitment') ||
-      /\b(what\s+is\s+your\s+exact\s+pricing|exact\s+pricing|fixed\s+price|how\s+much\s+will\s+it\s+cost)\b/i.test(lowerMsg)
-    ) {
-      simulatedResponse =
-        `Hi,\n\n` +
-        `Thank you for contacting ${companyName} regarding pricing. We evaluate pricing based on project scope, technical specifications, and deliverable milestones.\n\n` +
-        `Our team is reviewing your requirements in detail so we can discuss pricing options that align with your project goals. We will follow up with you shortly.\n\n` +
-        `Best regards,\n${companyName}`;
-    } else {
-      const variations = generateDraftVariations({
-        messageText: trimmedMessage,
-        companyContext,
-        structuredContext,
-        restrictedTopics: permissionEvaluation.restrictedTopics,
-        intent: classificationResult.intent,
-      });
-
-      simulatedResponse = variations.professional || permissionEvaluation.holdingResponseDraft || permissionEvaluation.customerHoldingResponse ||
-        `Hi,\n\n` +
-        `Thank you for reaching out to ${companyName}. We have received your inquiry and our leadership team is currently reviewing your request.\n\n` +
-        `We will follow up with you shortly.\n\n` +
-        `Best regards,\n${companyName}`;
+    for (const ev of universalResult.evidenceReferences) {
+      if (ev.title) knowledgeUsedSet.add(ev.title);
     }
   }
 
   // 10. Run Comprehensive Response Safety Validation
-  const validationResult = validateCustomerResponse({
+  const validationResult = universalResult?.validationResult || validateCustomerResponse({
     reply: simulatedResponse,
     clientMessage: trimmedMessage,
     history,
     companyContext,
+    companyKnowledge: companyContext?.companyKnowledge,
     companyInstruction: cleanInstruction || undefined,
   });
 
@@ -534,5 +503,33 @@ export async function runAiSimulation(
     companyInstructionInterpretation: instructionInterpretation,
     simulationOnly: true,
     blockedBySafety,
+    structuredQuestions: universalResult?.structuredAnalysis?.extractedQuestions?.map((q) => ({
+      id: q.id,
+      text: q.questionText,
+      intentCategory: q.intentCategory,
+    })),
+    retrievedEvidence: universalResult?.evidenceReferences?.map((r) => ({
+      questionId: r.questionId,
+      title: r.title,
+      excerptText: r.excerptText,
+      similarityScore: r.similarityScore,
+      isAuthoritative: r.isAuthoritative,
+    })),
+    answerabilityReport: universalResult?.answerabilityReport
+      ? {
+          overallState: universalResult.answerabilityReport.overallState,
+          evaluations: universalResult.answerabilityReport.evaluations.map((e) => ({
+            questionText: e.questionText,
+            state: e.state,
+            decisionReason: e.decisionReason,
+          })),
+        }
+      : undefined,
+    appliedCommunicationStyle: universalResult?.appliedCommunicationStyle,
+    validationResultSummary: {
+      isValid: validationResult.isValid,
+      issues: validationResult.issues,
+    },
+    reasonsForEscalation: universalResult?.reasonsForEscalation,
   };
 }

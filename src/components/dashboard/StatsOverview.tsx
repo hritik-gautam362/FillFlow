@@ -48,10 +48,10 @@ export function StatsOverview({ totalLeads, qualifiedLeads, briefsCount, avgScor
       {stats.map((stat, idx) => {
         const Icon = stat.icon;
         return (
-          <Card key={idx} className="p-5 border-slate-800 bg-slate-900/80">
+          <Card key={idx} className="p-5 border border-white/[0.08] bg-[#0c1222]/80 backdrop-blur-xl rounded-2xl shadow-xl shadow-black/25 hover:border-white/20 hover:-translate-y-0.5 transition-all duration-200">
             <div className="flex items-center justify-between">
               <span className="text-xs font-medium text-slate-400">{stat.title}</span>
-              <div className={`p-2 rounded-lg border ${stat.color}`}>
+              <div className={`p-2 rounded-xl border ${stat.color} shadow-sm`}>
                 <Icon className="h-4 w-4" />
               </div>
             </div>

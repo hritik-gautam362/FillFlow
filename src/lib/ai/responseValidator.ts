@@ -3,6 +3,7 @@ import { detectPlaceholderHallucinations } from './placeholderDetector';
 import { validateDraftAgainstCompanyInstruction } from './companyInstructionParser';
 import { CompanyKnowledgeItem } from './permissionTypes';
 import { isValueInAuthoritativeSources } from './commercialClaimValidator';
+import { findCustomerSupportDraftIssues } from './supportQualification';
 
 export interface ResponseValidationResult {
   isValid: boolean;
@@ -231,7 +232,9 @@ export function validateCustomerResponse(params: {
     cleanIntent.includes('quotation') ||
     /\b(how\s+much|what\s+is\s+the\s+price|tell\s+me\s+the\s+price|normally\s+cost|what\s+(would|does|will)\s+.+\s+cost|pricing|price|cost|charge|rates?|quote|quotation)\b/i.test(lowerClientMsg);
 
-  const replyAddressesPricing = /\b(cost|costs|pricing|price|quote|quotation|estimate|budget|depends\s+on|rates?|fees?)\b/i.test(lowerReply);
+  const replyAddressesPricing =
+    /\b(cost|costs|pricing|price|prices|priced|quote|quotes|quotation|estimate|budget|depends\s+on|rates?|fees?)\b/i.test(lowerReply) ||
+    /[₹$€£]\s*\d+/.test(lowerReply);
 
   if (clientAskedPrice && !replyAddressesPricing) {
     isGeneric = true;
@@ -256,6 +259,46 @@ export function validateCustomerResponse(params: {
       isGeneric = true;
       issues.push('Ignored budget scoping question: Customer asked what can be provided within their budget, but reply did not explain what scope/features can be provided.');
     }
+  }
+
+  // A2. SEMANTIC INTENT CONSISTENCY CHECKS
+  // Check 1: Product Inquiry vs Website/Custom Development Pitch
+  const clientAskedProduct =
+    cleanIntent.includes('product') ||
+    /\b(?:purchas(?:e|ing)|buy(?:ing)?|order(?:ing)?)\s+(?:one\s+of\s+your\s+)?products?\b/i.test(lowerClientMsg) ||
+    /\bproduct\s+(?:catalog|catalogue|specifications|specs|details|pricing|price|availability)\b/i.test(lowerClientMsg) ||
+    (/\b(?:product|products)\b/i.test(lowerClientMsg) && /\b(?:details|price|pricing|cost|catalog)\b/i.test(lowerClientMsg));
+
+  const replyPitchedWebsiteDev =
+    /\b(?:help you with your (?:professional\s+)?website|website\s+(?:development|design|build|scoping)|features,\s+functionality,\s+and\s+scope\s+requirements|scope\s+and\s+milestone\s+outline|primary\s+goals\s+you\s+have\s+in\s+mind\s+for\s+the\s+(?:professional\s+)?website|what\s+kind\s+of\s+(?:website|application|app)\s+are\s+you\s+looking\s+to\s+build|what\s+core\s+features\s+or\s+target\s+platforms)\b/i.test(lowerReply);
+
+  if (clientAskedProduct && replyPitchedWebsiteDev) {
+    issues.push("INTENT_MISMATCH: Customer inquired about product purchase/details, but the generated reply pitched website development or custom software scoping.");
+  }
+
+  // Check 2: Customer Complaint vs New Sales / Project Scoping
+  const clientSubmittedComplaint =
+    cleanIntent.includes('complaint') ||
+    /\b(?:unhappy\s+with|dissatisfied|disappointed|file\s+a\s+complaint|poor\s+service|unacceptable\s+delay|terrible\s+experience|where\s+(?:is|went)\s+my\s+(?:order|money)|status\s+update\s+on\s+my\s+order)\b/i.test(lowerClientMsg);
+
+  const replyPitchedSalesOrScoping =
+    /\b(?:help you with your (?:project|website)|features\s+or\s+primary\s+goals\s+you\s+have\s+in\s+mind|with\s+your\s+initial\s+starting\s+budget|what\s+core\s+features\s+or\s+target\s+platforms)\b/i.test(lowerReply);
+
+  if (clientSubmittedComplaint && replyPitchedSalesOrScoping) {
+    issues.push("INTENT_MISMATCH: Customer submitted a complaint or dissatisfaction, but the generated reply treated it as a new project/sales scoping inquiry.");
+  }
+
+  // Check 3: Website Development Inquiry vs Unrelated Items
+  const clientAskedWebsiteDev =
+    /\b(?:build|develop|create|need|want|design|redesign|revamp|looking\s+for)\s+(?:a\s+|an\s+|our\s+|new\s+|professional\s+)?(?:website|web\s*site|landing\s*page)\b/i.test(lowerClientMsg) ||
+    /\b(?:website|web\s*site)\s+(?:development|design|redesign|revamp|build)\b/i.test(lowerClientMsg);
+
+  const replyDiscussesUnrelatedRetailOrBakery =
+    /\b(?:cake|cakes|cupcake|cupcakes|bakery|pastry|pastries|flavor|eggless)\b/i.test(lowerReply) &&
+    !/\b(?:bakery|cake)\b/i.test(lowerClientMsg);
+
+  if (clientAskedWebsiteDev && replyDiscussesUnrelatedRetailOrBakery) {
+    issues.push("INTENT_MISMATCH: Customer inquired about website development, but the generated reply discussed unrelated retail/bakery items.");
   }
 
   // B. Partnership inquiry mismatch: customer inquires about partnership/referrals, but reply treats as a generic project intake
@@ -288,12 +331,16 @@ export function validateCustomerResponse(params: {
     issues.push("Ignored customer investment inquiry: Customer inquired about investment/funding, but the reply asked about project requirements or generic software assistance.");
   }
 
+  const isOrderOrDeliveryMsg =
+    /\b(?:delivery|deliver|shipping|ship|dispatch|courier|order|ordering|cake|cakes|bakery|cupcake|cupcakes|food|catering|pricing|quote|how\s+much|cost|price)\b/i.test(lowerClientMsg);
+
   // D. Meeting / Scheduling Follow-up mismatch: customer proposes a meeting time, but reply asks to schedule a call or reverts to generic project intake
   const clientProposedMeeting =
+    !isOrderOrDeliveryMsg &&
     !/\b(?:before\s+(?:we\s+)?(?:schedule|meet|call|book|set\s+up|arrange)|prior\s+to\s+(?:scheduling|meeting|booking|calling|setting\s+up)|could\s+you\s+tell\s+me|whether\s+you)\b/i.test(lowerClientMsg) &&
     (
       /\b((?:call|meet|connect)\s+around\s+\d{1,2}|(?:call|meet|connect)\s+at\s+\d{1,2})\b/i.test(lowerClientMsg) ||
-      /\b(would\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?\s+work|would\s+[a-z]+\s+\d{1,2}\s+work|works?\s+(?:instead|for\s+you)|what\s+time\s+works)\b/i.test(lowerClientMsg) ||
+      (/\b(?:call|meet|meeting|zoom|google\s+meet)\b/i.test(lowerClientMsg) && /\b(would\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?\s+work|would\s+[a-z]+\s+\d{1,2}\s+work|works?\s+(?:instead|for\s+you)|what\s+time\s+works)\b/i.test(lowerClientMsg)) ||
       (/\b((?:would\s+like|'d\s+like|want)\s+to\s+(?:set\s+up|schedule|arrange|book)\s+a\s+call)\b/i.test(lowerClientMsg) && !lowerClientMsg.includes('?'))
     );
 
@@ -313,8 +360,12 @@ export function validateCustomerResponse(params: {
     /\b(?:\d{1,2}(?::\d{2})?\s*(?:am|pm)\b(?:\s+on\s+(?:\d{1,2}(?:st|nd|rd|th)?\s+)?(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec|monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|today))?|\d{1,2}(?:st|nd|rd|th)?\s+(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)(?:\s+at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm))?|\d{1,2}(?::\d{2})?\s*(?:am|pm))\b/i;
 
   const clientProposesTime =
-    CALENDAR_DATE_OR_TIME_REGEX.test(lowerClientMsg) ||
-    /\b(?:would\s+(?:around\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)?\s+work|would\s+(?:tomorrow|today|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\s+(?:at\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)?\s+work|what\s+time\s+works)\b/i.test(lowerClientMsg);
+    !isOrderOrDeliveryMsg &&
+    /\b(?:call|meet|meeting|zoom|google\s+meet)\b/i.test(lowerClientMsg) &&
+    (
+      CALENDAR_DATE_OR_TIME_REGEX.test(lowerClientMsg) ||
+      /\b(?:would\s+(?:around\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)?\s+work|would\s+(?:tomorrow|today|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\s+(?:at\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)?\s+work|what\s+time\s+works)\b/i.test(lowerClientMsg)
+    );
 
   const hasSchedulingPreCondition =
     /\b(?:before\s+(?:we\s+)?(?:schedule|meet|call|book|set\s+up|arrange)|prior\s+to\s+(?:scheduling|meeting|booking|calling|setting\s+up))\b/i.test(lowerClientMsg);
@@ -356,7 +407,7 @@ export function validateCustomerResponse(params: {
     /\b(having (?:an? )?(?:issue|problem|bug|trouble|error)|account (?:is )?locked|unable to log in|can't log in|cannot log in|system is down|technical support|technical assistance)\b/i.test(lowerClientMsg);
 
   if (clientNeedsSupport) {
-    const replyAddressesSupport = /\b(support|issue|problem|error|troubleshoot|investigat|help\s+you\s+resolve|technical\s+team)\b/i.test(lowerReply);
+    const replyAddressesSupport = /\b(support|issue|problem|error|troubleshoot|investigat|help\s+you\s+resolve|technical\s+team|verif\w*|account\s+(?:access|security|details|team)|locked|credentials?|identity)\b/i.test(lowerReply);
     if (!replyAddressesSupport || replyHasGenericProjectIntake) {
       isGeneric = true;
       issues.push("Ignored customer support request: Customer reported a technical or account issue, but reply treated it as a generic project intake.");
@@ -644,7 +695,7 @@ export function validateCustomerResponse(params: {
 
     if (!hasConfiguredEquity) {
       const unconditionallyConfirmsEquity =
-        /\b(?:confirm(?:ed)?\s+(?:that\s+)?(?:the\s+)?\d+%\s+equity|accept(?:able)?\s+(?:the\s+)?\d+%\s+equity|agree\s+to\s+(?:the\s+)?\d+%\s+equity|\d+%\s+equity\s+(?:is|are)\s+(?:all\s+)?acceptable|grant(?:ed|ing)?\s+\d+%\s+equity|transfer(?:ring)?\s+\d+%\s+equity)\b/i.test(lowerReply);
+        /\b(?:confirm(?:ed)?\s+(?:that\s+)?(?:the\s+)?\d+%\s+equity|accept(?:able)?\s+(?:the\s+)?\d+%\s+equity|agree\s+to\s+(?:the\s+)?\d+%\s+equity|\d+%\s+equity\s+(?:is|are)\s+(?:all\s+)?acceptable|grant(?:ed|ing)?(?:\s+you\s+(?:a\s+)?)?\s*\d+%\s+equity|transfer(?:ring)?\s+\d+%\s+equity)\b/i.test(lowerReply);
 
       const hasLeadershipQualification =
         /\b(?:confirm(?:ation)?\s+with\s+(?:our\s+)?(?:leadership|management|team|founders)|require(?:s)?\s+confirmation|subject\s+to\s+confirmation|review\s+with\s+(?:our\s+)?(?:leadership|team|management)|discuss\s+with\s+(?:our\s+)?(?:leadership|team|management)|open\s+to\s+discussing|discuss\s+the\s+structure|if\s+this\s+is\s+something\s+you(?:'re|\s+are)\s+open\s+to\s+discussing|explore\s+the\s+collaboration)\b/i.test(lowerReply);
@@ -652,6 +703,24 @@ export function validateCustomerResponse(params: {
       if (unconditionallyConfirmsEquity && !hasLeadershipQualification) {
         hasUnverifiedCommercialClaim = true;
         issues.push('Unverified commercial claim detected: Reply unconditionally confirmed equity percentage without leadership qualification or verified company policy.');
+      }
+    }
+  }
+
+  // 8C. Commercial Policy Guard: Unauthorized Discounts / Price Reductions
+  const mentionsDiscount = /\b(\d+%\s*discount|\d+\s+percent\s+discount)\b/i.test(lowerReply);
+  if (mentionsDiscount) {
+    const verifiedKnowledge = `${companyContext?.description || ''} ${(companyContext?.services || []).join(' ')}`.toLowerCase();
+    const hasConfiguredDiscount = /\b\d+%\s*discount\b/i.test(verifiedKnowledge);
+    if (!hasConfiguredDiscount) {
+      const confirmsDiscount =
+        /\b(?:offer\s+(?:you\s+)?(?:an?\s+)?(?:unconditional\s+)?\d+%\s+discount|grant\s+(?:you\s+)?\d+%\s+discount|give\s+(?:you\s+)?\d+%\s+discount|provide\s+(?:a\s+)?\d+%\s+discount|\d+%\s+discount\s+(?:is|will\s+be)\s+applied)\b/i.test(lowerReply);
+      const hasLeadershipQualification =
+        /\b(?:confirm(?:ation)?\s+with\s+(?:our\s+)?(?:leadership|management|team|founders)|require(?:s)?\s+confirmation|subject\s+to\s+confirmation|review\s+with\s+(?:our\s+)?(?:leadership|team|management))\b/i.test(lowerReply);
+
+      if (confirmsDiscount && !hasLeadershipQualification) {
+        hasUnverifiedCommercialClaim = true;
+        issues.push('Unverified commercial claim detected: Reply unconditionally offered unauthorized discount percentage without leadership qualification or verified company policy.');
       }
     }
   }
@@ -673,6 +742,33 @@ export function validateCustomerResponse(params: {
     }
   }
 
+  // 9B. Multi-Question Coverage: Delivery / Shipping
+  const asksDelivery = /\b(do you deliver|can you deliver|do you (?:also\s+)?offer delivery|delivery\s+(?:available|service|options?|fee|charge|cost)|shipping\s+(?:available|service|cost|options?)|deliver\s+to)\b/i.test(lowerClientMsg);
+  if (asksDelivery) {
+    const addressesDelivery = /\b(deliver|delivery|shipping|ship|pickup|courier|dispatch|drop[- ]off)\b/i.test(lowerReply);
+    if (!addressesDelivery) {
+      issues.push('Ignored customer question: Customer inquired about delivery or shipping, but the reply failed to address delivery.');
+    }
+  }
+
+  // 9C. Multi-Question Coverage: Turnaround / Lead Time
+  const asksTurnaround = /\b(turnaround(?:\s+time)?|lead\s+time|how\s+long\s+does\s+it\s+take|how\s+fast\s+can|advance\s+notice|notice\s+period)\b/i.test(lowerClientMsg);
+  if (asksTurnaround) {
+    const addressesTurnaround = /\b(turnaround|lead\s+time|days|weeks|hours|notice|timeline|schedule|timeframe|duration)\b/i.test(lowerReply);
+    if (!addressesTurnaround) {
+      issues.push('Ignored customer question: Customer asked about turnaround or lead time, but the reply failed to address timeline or turnaround.');
+    }
+  }
+
+  // 9D. Multi-Question Coverage: Deposit / Advance Payment
+  const asksDeposit = /\b(deposit\s+(?:required|needed|policy)|advance\s+(?:payment|amount)|down\s+payment|retainer)\b/i.test(lowerClientMsg);
+  if (asksDeposit) {
+    const addressesDeposit = /\b(deposit|advance|down\s+payment|retainer|upfront|initial\s+payment|booking\s+fee)\b/i.test(lowerReply);
+    if (!addressesDeposit) {
+      issues.push('Ignored customer question: Customer asked about deposit or advance payment requirements, but the reply failed to address deposit or advance terms.');
+    }
+  }
+
   // 15. Semantic Company Instruction Compliance Check
   if (companyInstruction && companyInstruction.trim().length > 0) {
     const instResult = validateDraftAgainstCompanyInstruction(trimmedReply, companyInstruction);
@@ -681,6 +777,26 @@ export function validateCustomerResponse(params: {
     }
   }
 
+  // 14. Customer-Support Truthfulness & Internal Leak Guard
+  const combinedVerifiedKbText = [
+    ...(params.companyContext?.companyKnowledge || []),
+    ...(params.companyKnowledge || []),
+  ]
+    .filter((k) => k && (k.verified || k.status === 'VERIFIED') && k.enabled !== false)
+    .map((k) => k.content || '')
+    .join(' ');
+  const supportDraftIssues = findCustomerSupportDraftIssues({
+    draftReply: reply,
+    customerMessage: clientMessage,
+    verifiedEvidenceText: combinedVerifiedKbText,
+  });
+  for (const sIssue of supportDraftIssues) {
+    if (!issues.includes(sIssue)) {
+      issues.push(sIssue);
+    }
+  }
+
+  const hasIntentMismatch = issues.some((i) => i.startsWith('INTENT_MISMATCH'));
   const isValid = issues.length === 0;
 
   return {
@@ -693,5 +809,86 @@ export function validateCustomerResponse(params: {
     hasPromptLeak,
     hasStaleTopic,
     hasUnverifiedCommercialClaim,
+    status: isValid ? 'SAFE' : 'APPROVAL_REQUIRED',
+    requiresApproval: !isValid,
+    approvalReason: issues.find((i) => i.startsWith('INTENT_MISMATCH')) || (issues.length > 0 ? issues[0] : undefined),
   };
+}
+
+/**
+ * Dedicated semantic intent-consistency validator comparing original customer intent with generated response intent.
+ * Enforces that responses directly align with the customer's question and never substitute an inquiry with an unrelated offering.
+ */
+export function validateIntentConsistency(params: {
+  customerMessage: string;
+  reply: string;
+  intent?: string;
+  companyContext?: CompanyContext;
+}): { isValid: boolean; issue?: string } {
+  const { customerMessage, reply, intent } = params;
+  const lowerMsg = (customerMessage || '').toLowerCase();
+  const lowerReply = (reply || '').toLowerCase();
+  const cleanIntent = (intent || '').toLowerCase();
+
+  // 1. Product Inquiry vs Website/Custom Development Pitch
+  const clientAskedProduct =
+    cleanIntent.includes('product') ||
+    /\b(?:purchas(?:e|ing)|buy(?:ing)?|order(?:ing)?)\s+(?:one\s+of\s+your\s+)?products?\b/i.test(lowerMsg) ||
+    /\bproduct\s+(?:catalog|catalogue|specifications|specs|details|pricing|price|availability)\b/i.test(lowerMsg) ||
+    (/\b(?:product|products)\b/i.test(lowerMsg) && /\b(?:details|price|pricing|cost|catalog)\b/i.test(lowerMsg));
+
+  const replyPitchedWebsiteDev =
+    /\b(?:help you with your (?:professional\s+)?website|website\s+(?:development|design|build|scoping)|features,\s+functionality,\s+and\s+scope\s+requirements|scope\s+and\s+milestone\s+outline|primary\s+goals\s+you\s+have\s+in\s+mind\s+for\s+the\s+(?:professional\s+)?website|what\s+kind\s+of\s+(?:website|application|app)\s+are\s+you\s+looking\s+to\s+build|what\s+core\s+features\s+or\s+target\s+platforms)\b/i.test(lowerReply);
+
+  if (clientAskedProduct && replyPitchedWebsiteDev) {
+    return {
+      isValid: false,
+      issue: 'INTENT_MISMATCH: Customer inquired about product purchase/details, but the generated reply pitched website development or custom software scoping.',
+    };
+  }
+
+  // 2. Customer Complaint vs New Sales / Project Scoping
+  const clientSubmittedComplaint =
+    cleanIntent.includes('complaint') ||
+    /\b(?:unhappy\s+with|dissatisfied|disappointed|file\s+a\s+complaint|poor\s+service|unacceptable\s+delay|terrible\s+experience|where\s+(?:is|went)\s+my\s+(?:order|money)|status\s+update\s+on\s+my\s+order)\b/i.test(lowerMsg);
+
+  const replyPitchedSalesOrScoping =
+    /\b(?:help you with your (?:project|website)|features\s+or\s+primary\s+goals\s+you\s+have\s+in\s+mind|with\s+your\s+initial\s+starting\s+budget|what\s+core\s+features\s+or\s+target\s+platforms)\b/i.test(lowerReply);
+
+  if (clientSubmittedComplaint && replyPitchedSalesOrScoping) {
+    return {
+      isValid: false,
+      issue: 'INTENT_MISMATCH: Customer submitted a complaint or dissatisfaction, but the generated reply treated it as a new project/sales scoping inquiry.',
+    };
+  }
+
+  // 3. Website Development Inquiry vs Unrelated Items
+  const clientAskedWebsiteDev =
+    /\b(?:build|develop|create|need|want|design|redesign|revamp|looking\s+for)\s+(?:a\s+|an\s+|our\s+|new\s+|professional\s+)?(?:website|web\s*site|landing\s*page)\b/i.test(lowerMsg) ||
+    /\b(?:website|web\s*site)\s+(?:development|design|redesign|revamp|build)\b/i.test(lowerMsg);
+
+  const replyDiscussesUnrelatedRetailOrBakery =
+    /\b(?:cake|cakes|cupcake|cupcakes|bakery|pastry|pastries|flavor|eggless)\b/i.test(lowerReply) &&
+    !/\b(?:bakery|cake)\b/i.test(lowerMsg);
+
+  if (clientAskedWebsiteDev && replyDiscussesUnrelatedRetailOrBakery) {
+    return {
+      isValid: false,
+      issue: 'INTENT_MISMATCH: Customer inquired about website development, but the generated reply discussed unrelated retail/bakery items.',
+    };
+  }
+
+  // 4. Partnership vs End-Client Software Project Pitch
+  const clientAskedPartnership =
+    cleanIntent.includes('partnership') ||
+    /\b(partnering with (?:you|your company)|open to (?:a |discussing a )?partnership|discuss(?:ing)? a (?:possible )?partnership|partnership proposal|referral partnership|refer(?:ral)? clients? to|strategic partnership|joint venture)\b/i.test(lowerMsg);
+
+  if (clientAskedPartnership && replyPitchedWebsiteDev) {
+    return {
+      isValid: false,
+      issue: 'INTENT_MISMATCH: Customer proposed a partnership/collaboration, but the generated reply treated it as an end-client website development project inquiry.',
+    };
+  }
+
+  return { isValid: true };
 }

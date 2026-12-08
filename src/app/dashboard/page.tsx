@@ -8,6 +8,7 @@ import { StatsOverview } from '@/components/dashboard/StatsOverview';
 import { AutomationAccessOverview } from '@/components/dashboard/AutomationAccessOverview';
 import { AiApprovalQueueSection } from '@/components/dashboard/AiApprovalQueueSection';
 import { AiControlCenterSection } from '@/components/dashboard/AiControlCenterSection';
+import { EmailConversationsSection } from '@/components/dashboard/EmailConversationsSection';
 import { formatINR } from '@/lib/formatters';
 
 const BriefDetailModal = dynamic(
@@ -170,38 +171,38 @@ export default function DashboardPage() {
     totalCount > 0 ? Math.round(leads.reduce((acc, l) => acc + l.qualificationScore, 0) / totalCount) : 0;
 
   return (
-    <div className="min-h-screen flex flex-col bg-slate-950 text-slate-100 selection:bg-indigo-500 selection:text-white">
+    <div className="min-h-screen flex flex-col bg-[#060913] text-slate-100 selection:bg-purple-500 selection:text-white ambient-bg relative overflow-x-clip">
       <Navbar />
 
-      <main className="flex-1 py-8 px-4 sm:px-6 lg:px-8 mx-auto max-w-7xl w-full space-y-8">
+      <main className="flex-1 py-6 sm:py-8 px-4 sm:px-6 lg:px-8 mx-auto max-w-7xl w-full space-y-6 sm:space-y-8">
         {/* Dashboard Header Bar */}
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-800 pb-6">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-white/[0.08] pb-6">
           <div className="space-y-1">
             <div className="flex items-center gap-3">
-              <h1 className="text-2xl sm:text-3xl font-bold text-white tracking-tight">
+              <h1 className="text-2xl sm:text-3xl font-extrabold text-white tracking-tight">
                 Company Dashboard
               </h1>
-              <Badge variant="purple" className="flex items-center gap-1">
+              <Badge variant="pro" className="flex items-center gap-1.5 py-0.5 px-3">
                 <Bot className="h-3 w-3" />
-                {company?.name || 'Workspace'}
+                <span>{company?.name || 'Workspace'}</span>
               </Badge>
             </div>
-            <p className="text-sm text-slate-400">
-              Overview of inbound WhatsApp & Web chat leads, AI qualification scores, and project briefs.
+            <p className="text-xs sm:text-sm text-slate-400 leading-relaxed">
+              Overview of inbound WhatsApp, Email & Web chat leads, AI qualification scores, and project briefs.
             </p>
           </div>
 
           {/* Action CTAs */}
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2.5 sm:gap-3">
             <Button
               variant="outline"
               size="sm"
               onClick={() => loadDashboardData(true)}
               disabled={isRefreshing || loading}
-              className="flex items-center gap-1.5 border-slate-800 bg-slate-900 text-slate-300 hover:text-white"
+              className="flex items-center gap-1.5 rounded-full border-white/10 bg-white/[0.04] text-slate-300 hover:text-white hover:bg-white/[0.08] shadow-sm"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin text-indigo-400' : ''}`} />
-              {isRefreshing ? 'Refreshing...' : 'Refresh Data'}
+              <span>{isRefreshing ? 'Refreshing...' : 'Refresh Data'}</span>
             </Button>
 
             <Button
@@ -209,17 +210,17 @@ export default function DashboardPage() {
               size="sm"
               onClick={() => setIsExportModalOpen(true)}
               disabled={leads.length === 0}
-              className="flex items-center gap-1.5"
+              className="flex items-center gap-1.5 rounded-full shadow-[0_0_16px_rgba(139,92,246,0.35)]"
             >
               <FileSpreadsheet className="h-4 w-4" />
-              Export Excel Report
+              <span>Export Excel Report</span>
             </Button>
           </div>
         </div>
 
         {/* Error Notification if any */}
         {error && (
-          <div className="p-4 rounded-xl bg-destructive/10 border border-destructive/20 text-destructive flex items-center justify-between gap-4">
+          <div className="p-4 rounded-2xl bg-destructive/10 border border-destructive/25 text-destructive flex items-center justify-between gap-4 backdrop-blur-md">
             <div className="flex items-center gap-2 text-xs">
               <AlertCircle className="h-4 w-4 shrink-0" />
               <span>{error}</span>
@@ -228,47 +229,53 @@ export default function DashboardPage() {
               variant="outline"
               size="sm"
               onClick={() => loadDashboardData()}
-              className="text-xs shrink-0 border-destructive/30"
+              className="text-xs shrink-0 border-destructive/30 rounded-xl"
             >
               Retry
             </Button>
           </div>
         )}
 
-        {/* Incomplete Onboarding Banner (Non-intrusive reminder for newly registered companies) */}
+        {/* Incomplete Onboarding Banner */}
         {company && company.onboardingCompleted === false && (
-          <div className="rounded-xl border border-indigo-500/30 bg-gradient-to-r from-indigo-950/40 via-purple-950/30 to-slate-900/50 p-4 text-slate-200 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 shadow-lg">
-            <div className="flex items-center gap-3">
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-indigo-500/20 text-indigo-400">
+          <div className="rounded-2xl border border-purple-500/30 bg-gradient-to-r from-purple-950/40 via-[#0e162d]/70 to-[#0c1222]/80 p-4 sm:p-5 text-slate-200 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 shadow-xl backdrop-blur-xl relative overflow-hidden">
+            <div className="absolute top-0 inset-x-0 h-[1px] bg-gradient-to-r from-transparent via-purple-500/40 to-transparent" />
+            <div className="flex items-center gap-3.5">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-purple-500/20 text-purple-300 border border-purple-500/30 shadow-sm">
                 <Sparkles className="h-5 w-5" />
               </div>
               <div>
                 <p className="text-sm font-semibold text-white">Complete your AI workspace setup</p>
-                <p className="text-xs text-slate-400">
+                <p className="text-xs text-slate-400 mt-0.5">
                   Configure your company profile, business hours, AI knowledge, and Gmail connection in the guided setup wizard.
                 </p>
               </div>
             </div>
             <Link href="/onboarding">
-              <Button size="sm" className="bg-indigo-600 hover:bg-indigo-500 text-white text-xs shrink-0 shadow-md">
-                Resume Setup ({company.onboardingStep || 1}/7)
+              <Button size="sm" variant="glow" className="text-xs shrink-0 shadow-md rounded-xl">
+                <span>Resume Setup ({company.onboardingStep || 1}/7)</span>
                 <ArrowRight className="h-3.5 w-3.5 ml-1.5" />
               </Button>
             </Link>
           </div>
         )}
 
-        {/* AI Approvals Workflow Queue Section (Priority 1: Immediate visibility for responses waiting for company authorization) */}
+        {/* AI Approvals Workflow Queue Section */}
         {company?.id && (
           <AiApprovalQueueSection companyId={company.id} />
         )}
 
-        {/* Gmail / Email Automation Status & Access (Priority 2) */}
+        {/* Email Automation Conversations Section (Grouped strictly by Gmail threadId) */}
+        {company?.id && (
+          <EmailConversationsSection companyId={company.id} />
+        )}
+
+        {/* Gmail / Email Automation Status & Access */}
         {company?.id && (
           <AutomationAccessOverview companyId={company.id} />
         )}
 
-        {/* Other Email Automation Settings / AI Control Center (Priority 3) */}
+        {/* Other Email Automation Settings / AI Control Center */}
         {company?.id && (
           <AiControlCenterSection companyId={company.id} />
         )}
@@ -285,51 +292,63 @@ export default function DashboardPage() {
         <div className="space-y-4">
 
           {/* Search & Filter Toolbar */}
-          <Card className="p-4 border-slate-800 bg-slate-900/90 flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <Card className="p-4 border border-white/[0.08] bg-[#0c1222]/85 backdrop-blur-xl rounded-2xl flex flex-col md:flex-row md:items-center justify-between gap-4 shadow-xl">
 
             {/* Search Input */}
             <div className="relative flex-1 max-w-md">
-              <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-500" />
+              <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-500" />
               <Input
                 type="text"
                 placeholder="Search leads, companies, or project types..."
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                className="pl-9 bg-slate-950 border-slate-800 text-xs"
+                className="pl-9 bg-[#070b16]/70 border-white/10 text-xs rounded-xl focus:border-indigo-500"
               />
             </div>
 
             {/* Filter Dropdowns */}
             <div className="flex flex-wrap items-center gap-3 text-xs">
-              <div className="flex items-center gap-1.5 text-slate-400">
-                <Filter className="h-3.5 w-3.5" /> Filter Source:
+              <div className="flex items-center gap-1.5 text-slate-400 text-[11px] font-medium">
+                <Filter className="h-3.5 w-3.5 text-slate-400" /> Source:
               </div>
-              <div className="flex items-center rounded-lg bg-slate-950 p-1 border border-slate-800">
+              <div className="flex items-center rounded-full bg-[#070b16]/80 p-1 border border-white/10">
                 <button
                   onClick={() => setChannelFilter('all')}
-                  className={`px-2.5 py-1 rounded-md transition-colors ${channelFilter === 'all' ? 'bg-indigo-600 text-white font-medium' : 'text-slate-400 hover:text-white'
-                    }`}
+                  className={`px-3 py-1 rounded-full transition-all text-xs cursor-pointer ${
+                    channelFilter === 'all'
+                      ? 'bg-indigo-600 text-white font-medium shadow-sm'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
                 >
                   All
                 </button>
                 <button
                   onClick={() => setChannelFilter('whatsapp')}
-                  className={`px-2.5 py-1 rounded-md transition-colors flex items-center gap-1 ${channelFilter === 'whatsapp' ? 'bg-emerald-600 text-white font-medium' : 'text-slate-400 hover:text-white'
-                    }`}
+                  className={`px-3 py-1 rounded-full transition-all text-xs flex items-center gap-1.5 cursor-pointer ${
+                    channelFilter === 'whatsapp'
+                      ? 'bg-emerald-600 text-white font-medium shadow-sm'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
                 >
                   <MessageSquare className="h-3 w-3" /> WhatsApp
                 </button>
                 <button
                   onClick={() => setChannelFilter('web_chat')}
-                  className={`px-2.5 py-1 rounded-md transition-colors flex items-center gap-1 ${channelFilter === 'web_chat' ? 'bg-indigo-600 text-white font-medium' : 'text-slate-400 hover:text-white'
-                    }`}
+                  className={`px-3 py-1 rounded-full transition-all text-xs flex items-center gap-1.5 cursor-pointer ${
+                    channelFilter === 'web_chat'
+                      ? 'bg-indigo-600 text-white font-medium shadow-sm'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
                 >
                   <Globe className="h-3 w-3" /> Web Chat
                 </button>
                 <button
                   onClick={() => setChannelFilter('email')}
-                  className={`px-2.5 py-1 rounded-md transition-colors flex items-center gap-1 ${channelFilter === 'email' ? 'bg-purple-600 text-white font-medium' : 'text-slate-400 hover:text-white'
-                    }`}
+                  className={`px-3 py-1 rounded-full transition-all text-xs flex items-center gap-1.5 cursor-pointer ${
+                    channelFilter === 'email'
+                      ? 'bg-purple-600 text-white font-medium shadow-sm'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
                 >
                   <Mail className="h-3 w-3" /> Email
                 </button>
@@ -339,7 +358,7 @@ export default function DashboardPage() {
               <select
                 value={statusFilter}
                 onChange={(e) => setStatusFilter(e.target.value as LeadStatus | 'all')}
-                className="rounded-lg bg-slate-950 border border-slate-800 px-3 py-1.5 text-xs text-slate-300 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                className="rounded-xl bg-[#070b16]/80 border border-white/10 px-3 py-1.5 text-xs text-slate-300 focus:outline-none focus:ring-1 focus:ring-indigo-500 cursor-pointer"
               >
                 <option value="all">All Statuses</option>
                 <option value="new">New</option>
@@ -354,20 +373,20 @@ export default function DashboardPage() {
           </Card>
 
           {/* Leads Table */}
-          <Card className="border-slate-800 bg-slate-900/80 overflow-hidden">
+          <Card className="border border-white/[0.08] bg-[#0c1222]/85 backdrop-blur-xl rounded-2xl overflow-hidden shadow-xl">
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
-                <thead className="bg-slate-950/80 text-slate-400 uppercase font-mono border-b border-slate-800">
+                <thead className="bg-[#070b16]/90 text-slate-400 uppercase font-mono text-[11px] border-b border-white/[0.08]">
                   <tr>
-                    <th className="px-5 py-3.5">Client & Company</th>
-                    <th className="px-5 py-3.5">Inbound Channel</th>
-                    <th className="px-5 py-3.5">AI Score</th>
-                    <th className="px-5 py-3.5">Project Scope / Budget</th>
-                    <th className="px-5 py-3.5">Status</th>
-                    <th className="px-5 py-3.5 text-right">Actions</th>
+                    <th className="px-5 py-3.5 font-semibold">Client & Company</th>
+                    <th className="px-5 py-3.5 font-semibold">Inbound Channel</th>
+                    <th className="px-5 py-3.5 font-semibold">AI Score</th>
+                    <th className="px-5 py-3.5 font-semibold">Project Scope / Budget</th>
+                    <th className="px-5 py-3.5 font-semibold">Status</th>
+                    <th className="px-5 py-3.5 text-right font-semibold">Actions</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-800/80">
+                <tbody className="divide-y divide-white/[0.05]">
                   {loading ? (
                     // Loading skeleton state
                     Array.from({ length: 4 }).map((_, idx) => (
@@ -498,10 +517,10 @@ export default function DashboardPage() {
                                 variant="outline"
                                 size="sm"
                                 onClick={() => handleOpenLead(lead, hasBrief ? 'brief' : 'overview')}
-                                className="text-xs flex items-center gap-1 border-slate-700 bg-slate-950 hover:bg-slate-800"
+                                className="text-xs flex items-center gap-1.5 border-white/10 bg-white/[0.04] hover:bg-white/[0.08] text-slate-200 hover:text-white rounded-xl transition-all"
                               >
                                 <Eye className="h-3.5 w-3.5 text-indigo-400" />
-                                {hasBrief ? 'View Brief' : 'View Details'}
+                                <span>{hasBrief ? 'View Brief' : 'View Details'}</span>
                               </Button>
                             </div>
                           </td>

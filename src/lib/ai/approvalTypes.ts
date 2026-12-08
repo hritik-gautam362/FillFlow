@@ -22,6 +22,7 @@ export interface DraftVariation {
 export interface AiApprovalItem {
   id: string;
   companyId: string;
+  channel?: 'email' | 'whatsapp';
   leadId: string;
   gmailThreadId?: string;
   inboundMessageId: string;
@@ -94,6 +95,8 @@ export interface AiApprovalItem {
 
   // Status and audit trail
   status: ApprovalStatus;
+  sendLockStatus?: string;
+  activeSendAttemptId?: string | null;
   rejectionReason?: string;
   approvedBy?: string;
   approvedAt?: string;
@@ -116,6 +119,7 @@ export interface AiApprovalItem {
 
 export interface CreateApprovalItemInput {
   companyId: string;
+  channel?: 'email' | 'whatsapp';
   leadId: string;
   gmailThreadId?: string;
   inboundMessageId: string;
@@ -153,6 +157,7 @@ export interface CreateApprovalItemInput {
   customerHoldingResponse?: string;
   holdingResponseSent?: boolean;
   holdingOutboundMessageId?: string;
+  allowedCalculatedPriceTokens?: string[];
   baseDraft: string;
   companyInstruction?: string;
   variations?: {
@@ -161,6 +166,8 @@ export interface CreateApprovalItemInput {
     warm?: string;
     concise: string;
   };
+  companyName?: string;
+  validationResult?: ResponseValidationResult;
   inReplyTo?: string;
   references?: string;
   activityTimeline?: AIActivityLogEntry[];

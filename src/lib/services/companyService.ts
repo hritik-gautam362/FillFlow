@@ -26,6 +26,9 @@ export type BusinessHoursInput = {
 export type CommunicationSettingsInput = {
   tone?: string;
   responseDelay?: string;
+  replyLengthPreference?: string;
+  preferredLanguage?: string;
+  customGuidelines?: string | null;
   signature?: string | null;
   signatureEnabled?: boolean;
 };
@@ -233,6 +236,9 @@ export async function updateCompany(id: string, data: UpdateCompanyInput) {
   if (hasCommObject || hasFlatComm) {
     const tone = data.communicationSettings?.tone ?? data.tone;
     const responseDelay = data.communicationSettings?.responseDelay ?? data.responseDelay;
+    const replyLengthPreference = data.communicationSettings?.replyLengthPreference;
+    const preferredLanguage = data.communicationSettings?.preferredLanguage;
+    const customGuidelines = data.communicationSettings?.customGuidelines;
     const signature = data.communicationSettings?.signature ?? data.signature;
     const signatureEnabled = data.communicationSettings?.signatureEnabled ?? data.signatureEnabled;
 
@@ -242,12 +248,18 @@ export async function updateCompany(id: string, data: UpdateCompanyInput) {
         companyId: id,
         tone: tone || 'professional',
         responseDelay: responseDelay || 'immediate',
+        replyLengthPreference: replyLengthPreference || 'balanced',
+        preferredLanguage: preferredLanguage || 'en',
+        customGuidelines: customGuidelines || null,
         signature: signature !== undefined ? (signature ? signature.trim() : null) : null,
         signatureEnabled: signatureEnabled ?? false,
       },
       update: {
         ...(tone !== undefined && { tone }),
         ...(responseDelay !== undefined && { responseDelay }),
+        ...(replyLengthPreference !== undefined && { replyLengthPreference }),
+        ...(preferredLanguage !== undefined && { preferredLanguage }),
+        ...(customGuidelines !== undefined && { customGuidelines }),
         ...(signature !== undefined && { signature: signature ? signature.trim() : null }),
         ...(signatureEnabled !== undefined && { signatureEnabled }),
       },

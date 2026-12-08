@@ -60,46 +60,54 @@ enum ConnectionStatus {
 }
 
 model Company {
-  id        String   @id @default(cuid())
-  name      String
-  logo      String?
-  industry  String?
-  teamSize  String?
-  website   String?
-  phone     String?
-  address   String?
-  city      String?
-  state     String?
-  country   String?
-  timezone  String?
+  id                    String    @id @default(cuid())
+  name                  String
+  logo                  String?
+  industry              String?
+  teamSize              String?
+  website               String?
+  phone                 String?
+  address               String?
+  city                  String?
+  state                 String?
+  country               String?
+  timezone              String?
   onboardingCompleted   Boolean   @default(false)
   onboardingStep        Int       @default(1)
   onboardingCompletedAt DateTime?
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
 
-  users                 User[]
-  leads                 Lead[]
-  automationAccess      AutomationAccess[]
-  automationConnections AutomationConnection[]
-  quotaAuditLogs        AutomationQuotaAuditLog[]
-  aiPermission          CompanyAiPermission?
-  knowledge             CompanyKnowledge[]
-  aiSuggestions         CompanyAiSuggestion[]
-  communicationSettings CompanyCommunicationSettings?
-  businessHours         BusinessHours?
+  users                   User[]
+  leads                   Lead[]
+  automationAccess        AutomationAccess[]
+  automationConnections   AutomationConnection[]
+  quotaAuditLogs          AutomationQuotaAuditLog[]
+  aiPermission            CompanyAiPermission?
+  knowledge               CompanyKnowledge[]
+  aiSuggestions           CompanyAiSuggestion[]
+  communicationSettings   CompanyCommunicationSettings?
+  businessHours           BusinessHours?
+  AiApprovalItem          AiApprovalItem[]
+  AiApprovalSendAttempt   AiApprovalSendAttempt[]
+  SkippedEmailMessage     SkippedEmailMessage[]
+  CompanyKnowledgeVersion CompanyKnowledgeVersion[]
+  AiQuestionAnalysis      AiQuestionAnalysis[]
+  AiEvidenceReference     AiEvidenceReference[]
+  quotaReservations       AutomationQuotaReservation[]
+  regenerationOperations  AiRegenerationOperation[]
 }
 
 model User {
-  id           String    @id @default(cuid())
+  id           String   @id @default(cuid())
   name         String
-  email        String    @unique
+  email        String   @unique
   passwordHash String
-  role         UserRole  @default(company_admin)
+  role         UserRole @default(company_admin)
   companyId    String
-  company      Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  createdAt    DateTime  @default(now())
-  updatedAt    DateTime  @updatedAt
+  company      Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
 
   @@index([companyId])
   @@index([email])
@@ -120,32 +128,34 @@ model AutomationConnection {
   createdAt      DateTime         @default(now())
   updatedAt      DateTime         @updatedAt
 
+  @@unique([id, companyId])
   @@unique([companyId, automationType])
   @@index([companyId])
   @@index([status])
 }
 
 model AutomationAccess {
-  id               String         @id @default(cuid())
-  companyId        String
-  company          Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  automationType   AutomationType
-  enabled          Boolean        @default(false)
-  activatedAt      DateTime?
-  expiresAt        DateTime?
+  id             String         @id @default(cuid())
+  companyId      String
+  company        Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  automationType AutomationType
+  enabled        Boolean        @default(false)
+  activatedAt    DateTime?
+  expiresAt      DateTime?
 
   // Quota & Auto-lock fields
-  monthlyLimit     Int            @default(100)
-  usedCredits      Int            @default(0)
-  reservedCredits  Int            @default(0)
-  quotaLocked      Boolean        @default(false)
-  adminDisabled    Boolean        @default(false)
-  quotaPeriodStart DateTime       @default(now())
+  monthlyLimit     Int       @default(100)
+  usedCredits      Int       @default(0)
+  reservedCredits  Int       @default(0)
+  priorPeriodReservedCredits Int @default(0)
+  quotaLocked      Boolean   @default(false)
+  adminDisabled    Boolean   @default(false)
+  quotaPeriodStart DateTime  @default(now())
   nextResetAt      DateTime?
   lastResetAt      DateTime?
 
-  createdAt        DateTime       @default(now())
-  updatedAt        DateTime       @updatedAt
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 
   @@unique([companyId, automationType])
   @@index([companyId])
@@ -163,6 +173,20 @@ model AutomationQuotaAuditLog {
   @@index([companyId])
   @@index([action])
   @@index([createdAt])
+}
+
+model AutomationQuotaReservation {
+  id          String   @id @default(cuid())
+  companyId   String
+  company     Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  messageId   String
+  status      String   @default("RESERVED")
+  periodStart DateTime
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@unique([companyId, messageId])
+  @@index([companyId, status])
 }
 
 model Lead {
@@ -185,8 +209,9 @@ model Lead {
   createdAt          DateTime      @default(now())
   updatedAt          DateTime      @updatedAt
 
-  projectBrief ProjectBrief?
-  chatMessages ChatMessage[]
+  projectBrief   ProjectBrief?
+  chatMessages   ChatMessage[]
+  AiApprovalItem AiApprovalItem[]
 
   @@index([companyId])
   @@index([status])
@@ -265,20 +290,21 @@ model CompanyAiPermission {
 }
 
 model CompanyKnowledge {
-  id         String    @id @default(cuid())
-  companyId  String
-  company    Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  category   String    @default("company")
-  title      String
-  content    String    @db.Text
-  verified   Boolean   @default(false)
-  status     String    @default("PENDING_REVIEW")
-  source     String    @default("COMPANY")
-  verifiedAt DateTime?
-  verifiedBy String?
-  enabled    Boolean   @default(true)
-  createdAt  DateTime  @default(now())
-  updatedAt  DateTime  @updatedAt
+  id                      String                    @id @default(cuid())
+  companyId               String
+  company                 Company                   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  category                String                    @default("company")
+  title                   String
+  content                 String                    @db.Text
+  verified                Boolean                   @default(false)
+  status                  String                    @default("PENDING_REVIEW")
+  source                  String                    @default("COMPANY")
+  verifiedAt              DateTime?
+  verifiedBy              String?
+  enabled                 Boolean                   @default(true)
+  createdAt               DateTime                  @default(now())
+  updatedAt               DateTime                  @updatedAt
+  CompanyKnowledgeVersion CompanyKnowledgeVersion[]
 
   @@index([companyId])
   @@index([category])
@@ -302,15 +328,18 @@ model CompanyAiSuggestion {
 }
 
 model CompanyCommunicationSettings {
-  id               String   @id @default(cuid())
-  companyId        String   @unique
-  company          Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  tone             String   @default("professional")
-  responseDelay    String   @default("immediate")
-  signature        String?  @db.Text
-  signatureEnabled Boolean  @default(false)
-  createdAt        DateTime @default(now())
-  updatedAt        DateTime @updatedAt
+  id                    String   @id @default(cuid())
+  companyId             String   @unique
+  company               Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  tone                  String   @default("professional")
+  responseDelay         String   @default("immediate")
+  replyLengthPreference String   @default("balanced")
+  preferredLanguage     String   @default("en")
+  customGuidelines      String?  @db.Text
+  signature             String?  @db.Text
+  signatureEnabled      Boolean  @default(false)
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
 
   @@index([companyId])
 }
@@ -326,3 +355,212 @@ model BusinessHours {
 
   @@index([companyId])
 }
+
+model AiApprovalItem {
+  id                       String    @id
+  companyId                String
+  company                  Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  leadId                   String?
+  lead                     Lead?     @relation(fields: [leadId], references: [id], onDelete: SetNull)
+  leadIdSnapshot           String
+  customerEmailSnapshot    String
+  customerNameSnapshot     String
+  gmailThreadId            String?
+  inboundMessageId         String
+  subject                  String
+  latestCustomerMessage    String    @db.Text
+  conversationHistory      Json?     @default("[]")
+  intent                   String
+  riskLevel                String
+  permissionDecision       String
+  restrictedTopics         String[]  @default([])
+  whyApprovalRequired      String[]  @default([])
+  currentTurnRequirements  Json?     @default("[]")
+  commercialTermsDetected  String[]  @default([])
+  updatedOverrides         Json?     @default("[]")
+  customerHoldingResponse  String?   @db.Text
+  holdingResponseSent      Boolean   @default(false)
+  holdingResponseSentAt    DateTime?
+  holdingOutboundMessageId String?
+  variations               Json
+  selectedVariation        String
+  regeneratedVersions      Json?     @default("[]")
+  currentDraft             String    @db.Text
+  originalAiDraft          String    @db.Text
+  editedDraft              String?   @db.Text
+  isEdited                 Boolean   @default(false)
+  companyInstruction       String?   @db.Text
+  status                   String
+  sendLockStatus           String    @default("IDLE")
+  activeSendAttemptId      String?
+  rejectionReason          String?   @db.Text
+  approvedBy               String?
+  approvedAt               DateTime?
+  sentAt                   DateTime?
+  outboundMessageId        String?
+  policySnapshot           Json?
+  finalSentMessage         String?   @db.Text
+  validationResult         Json?
+  knowledgeSaved           Boolean   @default(false)
+  activityTimeline         Json?     @default("[]")
+  inReplyTo                String?
+  references               String?
+  createdAt                DateTime  @default(now())
+  updatedAt                DateTime  @updatedAt
+
+  sendAttempts           AiApprovalSendAttempt[]
+  questionAnalyses       AiQuestionAnalysis[]
+  regenerationOperations AiRegenerationOperation[]
+
+  @@unique([id, companyId])
+  @@index([companyId, status])
+  @@index([sendLockStatus])
+  @@index([leadIdSnapshot])
+}
+
+model AiApprovalSendAttempt {
+  id                     String          @id
+  companyId              String?
+  company                Company?        @relation(fields: [companyId], references: [id], onDelete: SetNull)
+  companyIdSnapshot      String
+  approvalItemId         String?
+  approvalItem           AiApprovalItem? @relation(fields: [approvalItemId], references: [id], onDelete: SetNull)
+  approvalItemIdSnapshot String
+  operationKey           String
+  status                 String
+  lockToken              String?
+  lockExpiresAt          DateTime?
+  provider               String          @default("google")
+  outboundMessageId      String?
+  recipientSnapshot      String
+  contentHash            String
+  quotaPeriodStart       DateTime
+  quotaDeducted          Boolean         @default(false)
+  errorMessage           String?         @db.Text
+  errorDetails           Json?
+  sendStartedAt          DateTime        @default(now())
+  completedAt            DateTime?
+  createdAt              DateTime        @default(now())
+  updatedAt              DateTime        @updatedAt
+
+  @@unique([companyIdSnapshot, approvalItemIdSnapshot, operationKey])
+  @@index([approvalItemIdSnapshot, status])
+}
+
+model SkippedEmailMessage {
+  id                String   @id
+  companyId         String
+  company           Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  providerMessageId String
+  threadId          String?
+  fromEmail         String
+  fromName          String?
+  recipient         String?
+  subject           String
+  snippet           String?  @db.Text
+  text              String?  @db.Text
+  classification    String
+  skipReason        String   @db.Text
+  confidence        Float?
+  status            String
+  allowlisted       Boolean  @default(false)
+  metadata          Json?    @default("{}")
+  receivedAt        DateTime
+  createdAt         DateTime @default(now())
+
+  @@unique([companyId, providerMessageId])
+  @@index([companyId, status])
+}
+
+model CompanyKnowledgeVersion {
+  id                 String            @id
+  knowledgeId        String?
+  knowledge          CompanyKnowledge? @relation(fields: [knowledgeId], references: [id], onDelete: SetNull)
+  companyId          String?
+  company            Company?          @relation(fields: [companyId], references: [id], onDelete: SetNull)
+  companyIdSnapshot  String
+  versionNumber      Int
+  title              String
+  content            String            @db.Text
+  category           String
+  tags               String[]          @default([])
+  verifiedStatus     String            @default("UNVERIFIED")
+  effectiveFrom      DateTime?
+  effectiveTo        DateTime?
+  snapshotMetadata   Json?             @default("{}")
+  retentionExpiresAt DateTime?
+  createdAt          DateTime          @default(now())
+
+  evidenceReferences AiEvidenceReference[]
+
+  @@unique([knowledgeId, versionNumber])
+  @@unique([id, companyIdSnapshot])
+  @@index([companyIdSnapshot])
+}
+
+model AiQuestionAnalysis {
+  id             String          @id
+  companyId      String
+  company        Company         @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  approvalItemId String?
+  approvalItem   AiApprovalItem? @relation(fields: [approvalItemId], references: [id], onDelete: SetNull)
+  questionText   String          @db.Text
+  intentCategory String?
+  confidence     Float?
+  resolvedAnswer String?         @db.Text
+  createdAt      DateTime        @default(now())
+
+  evidenceReferences AiEvidenceReference[]
+
+  @@unique([id, companyId])
+  @@index([companyId])
+}
+
+model AiEvidenceReference {
+  id                 String                  @id
+  companyId          String
+  company            Company                 @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  questionAnalysisId String
+  questionAnalysis   AiQuestionAnalysis      @relation(fields: [questionAnalysisId], references: [id], onDelete: Cascade)
+  knowledgeVersionId String
+  knowledgeVersion   CompanyKnowledgeVersion @relation(fields: [knowledgeVersionId], references: [id], onDelete: Restrict)
+  similarityScore    Float?
+  excerptText        String                  @db.Text
+  isContradicted     Boolean                 @default(false)
+  createdAt          DateTime                @default(now())
+
+  @@index([companyId])
+  @@index([questionAnalysisId])
+}
+
+model AiRegenerationOperation {
+  id                     String          @id @default(cuid())
+  companyId              String
+  company                Company         @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  approvalItemIdSnapshot String
+  approvalItemId         String?
+  approvalItem           AiApprovalItem? @relation(fields: [approvalItemId, companyId], references: [id, companyId], onDelete: SetNull)
+  regenerationKey        String
+  requestHash            String
+  status                 String          @default("PENDING")
+  leaseExpiresAt         DateTime?
+  leaseGeneration        BigInt          @default(0)
+  ownerToken             String?
+  baseDraftHash          String
+  resultDraftHash        String?
+  resultDraftText        String?         @db.Text
+  attemptCount           Int             @default(0)
+  errorClass             String?
+  errorMessage           String?         @db.Text
+  startedAt              DateTime?
+  completedAt            DateTime?
+  createdAt              DateTime        @default(now())
+  updatedAt              DateTime        @updatedAt
+
+  @@unique([companyId, approvalItemIdSnapshot, regenerationKey])
+  @@unique([id, companyId])
+  @@index([companyId, status])
+  @@index([approvalItemIdSnapshot, status])
+  @@index([leaseExpiresAt])
+}
+

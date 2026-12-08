@@ -8,6 +8,7 @@ import {
   CompanyKnowledgeCategory,
   TeachAiSuggestion,
 } from '@/lib/ai/permissionTypes';
+import { invalidateCompanyUnderstandingCache } from '@/lib/ai/messageUnderstanding';
 
 export const DEFAULT_TOPIC_POLICIES: CompanyTopicPolicies = {
   // General (Default: AUTO)
@@ -484,9 +485,14 @@ export async function updateCompanyPermissionConfig(
         },
       });
     }
+    // Invalidate company-scoped understanding cache on policy updates
+    invalidateCompanyUnderstandingCache(companyId);
   } catch {
     // Non-critical if synthetic mock company or detached environment
   }
+
+  // Ensure cache is invalidated even if external storage update throws
+  invalidateCompanyUnderstandingCache(companyId);
 
   return newConfig;
 }
@@ -532,6 +538,11 @@ export async function getCompanyKnowledge(companyId: string): Promise<CompanyKno
     }
     return [];
   }
+}
+
+export async function getVerifiedCompanyKnowledge(companyId: string): Promise<CompanyKnowledgeItem[]> {
+  const items = await getCompanyKnowledge(companyId);
+  return items.filter((k) => (k.verified || k.status === 'VERIFIED') && k.enabled !== false);
 }
 
 export async function addCompanyKnowledge(
@@ -588,6 +599,9 @@ export async function addCompanyKnowledge(
     ...cached,
     knowledge: [...currentKnowledge.filter((k) => k.id !== createdItem.id), createdItem],
   });
+
+  // Invalidate company understanding cache so new knowledge takes effect immediately
+  invalidateCompanyUnderstandingCache(companyId);
 
   return createdItem;
 }
@@ -668,6 +682,9 @@ export async function updateCompanyKnowledge(
     }
   }
 
+  // Invalidate company understanding cache on knowledge update
+  invalidateCompanyUnderstandingCache(companyId);
+
   return updatedItem;
 }
 
@@ -708,6 +725,9 @@ export async function deleteCompanyKnowledge(companyId: string, itemId: string):
       inMemoryCompanyConfigs.set(companyId, { ...cached, knowledge: filtered });
     }
   }
+
+  // Invalidate company understanding cache on knowledge deletion
+  invalidateCompanyUnderstandingCache(companyId);
 
   return deletedFromDb || deletedFromMemory;
 }

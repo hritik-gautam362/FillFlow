@@ -24,8 +24,16 @@ import {
   Radio,
   RefreshCw,
   Sparkles,
+  Send,
+  HelpCircle,
+  XCircle,
+  TrendingUp,
+  CheckCircle,
 } from 'lucide-react';
 import { formatDate } from '@/lib/formatters';
+import { SkippedMessagesSection } from '@/components/dashboard/SkippedMessagesSection';
+import { EmailConversationsSection } from '@/components/dashboard/EmailConversationsSection';
+import type { CompanyAutomationReadiness } from '@/lib/services/companyProfileCompletionService';
 
 interface EmailQuotaData {
   monthlyLimit: number;
@@ -37,6 +45,16 @@ interface EmailQuotaData {
   adminDisabled: boolean;
   quotaLocked: boolean;
   nextResetAt: string;
+}
+
+interface SyncStats {
+  checked: number;
+  processed: number;
+  replied: number;
+  skipped: number;
+  needsReview: number;
+  failed: number;
+  holdingResponsesSent?: number;
 }
 
 export default function EmailAutomationPage() {
@@ -53,6 +71,8 @@ export default function EmailAutomationPage() {
   const [mailgunDomain, setMailgunDomain] = React.useState('mg.fillflow.io');
   const [connecting, setConnecting] = React.useState(false);
   const [syncing, setSyncing] = React.useState(false);
+  const [syncStats, setSyncStats] = React.useState<SyncStats | null>(null);
+  const [skippedFilter, setSkippedFilter] = React.useState<'ALL' | 'NEWSLETTER' | 'SPAM' | 'IRRELEVANT' | 'NEEDS_REVIEW'>('ALL');
   const [copiedInbound, setCopiedInbound] = React.useState(false);
   const [copiedWebhook, setCopiedWebhook] = React.useState(false);
   const [copiedEvents, setCopiedEvents] = React.useState(false);
@@ -62,6 +82,8 @@ export default function EmailAutomationPage() {
   const [configuredPubSubTopic, setConfiguredPubSubTopic] = React.useState<string | null>(null);
   const [watchStatus, setWatchStatus] = React.useState<string | null>(null);
   const [watchExpiration, setWatchExpiration] = React.useState<string | null>(null);
+  const [readiness, setReadiness] = React.useState<CompanyAutomationReadiness | null>(null);
+  const [togglingActivation, setTogglingActivation] = React.useState(false);
 
   const originUrl = typeof window !== 'undefined' ? window.location.origin : 'https://your-domain.com';
   const inboundWebhookUrl = `${originUrl}/api/webhooks/mailgun/inbound`;
@@ -80,16 +102,31 @@ export default function EmailAutomationPage() {
 
       // Check URL parameters for OAuth return state
       let fromGoogleOAuth = false;
+      let connectedEmailParam: string | null = null;
       if (typeof window !== 'undefined') {
         const params = new URLSearchParams(window.location.search);
         if (params.get('google_connected') === 'true') {
           fromGoogleOAuth = true;
+          connectedEmailParam = params.get('connected_account');
           setActiveTab('google');
+          setConnectionStatus('connected');
+          setConnectedProvider('google');
+          if (connectedEmailParam) {
+            setGoogleEmail(decodeURIComponent(connectedEmailParam));
+          }
           setSuccessMsg('Google Gmail connection established successfully via OAuth 2.0.');
-          window.history.replaceState({}, document.title, window.location.pathname);
+        } else if (params.get('reauth_required') === 'true') {
+          const missing = params.get('missing_scope') || 'required Gmail permissions';
+          setError(
+            `Google authorization incomplete: Missing ${missing}. Please connect again and ensure all requested Gmail permissions are checked.`
+          );
+          setConnectionStatus('error');
+          setConnectedProvider(null);
+          setActiveTab('google');
         } else if (params.get('google_error')) {
           setError(`Google OAuth Error: ${decodeURIComponent(params.get('google_error') || '')}`);
-          window.history.replaceState({}, document.title, window.location.pathname);
+          setConnectionStatus('error');
+          setConnectedProvider(null);
         }
       }
 
@@ -116,74 +153,122 @@ export default function EmailAutomationPage() {
         }
       }
 
-      // 2. Fetch connection status with cache-busting timestamp
-      const connRes = await fetch(`/api/companies/${currentCompanyId}/automations/email/connection?t=${Date.now()}`, {
-        cache: 'no-store',
-        headers: { 'Cache-Control': 'no-cache' },
-      });
-      if (connRes.ok) {
-        const connJson = await connRes.json();
-        if (connJson.data) {
-          const status = connJson.data.status || 'not_connected';
-          setConnectionStatus(status);
+      // 2. Fetch connection status with cache-busting timestamp and read-after-write resilience
+      let connJson: any = null;
+      let attempts = 0;
+      const maxAttempts = fromGoogleOAuth ? 3 : 1;
 
-          const rawProvider = connJson.data.provider
-            ? String(connJson.data.provider).toLowerCase()
-            : null;
-
-          const isConnected = status === 'connected';
-          const validActiveProvider =
-            isConnected && (rawProvider === 'google' || rawProvider === 'mailgun')
-              ? (rawProvider as 'google' | 'mailgun')
-              : null;
-
-          setConnectedProvider(validActiveProvider);
-
-          if (connJson.data.connectedAt) {
-            setConnectedDate(formatDate(connJson.data.connectedAt));
-          } else {
-            setConnectedDate(null);
+      while (attempts < maxAttempts) {
+        attempts++;
+        const connRes = await fetch(
+          `/api/companies/${currentCompanyId}/automations/email/connection?t=${Date.now()}&a=${attempts}`,
+          {
+            cache: 'no-store',
+            headers: {
+              'Cache-Control': 'no-cache, no-store, must-revalidate',
+              Pragma: 'no-cache',
+            },
           }
-
-          if (connJson.data.domain) {
-            setMailgunDomain(connJson.data.domain);
-          }
-
-          if (connJson.data.googlePubSubWebhookUrl) {
-            setConfiguredPubSubWebhookUrl(connJson.data.googlePubSubWebhookUrl);
-          }
-          if (connJson.data.googlePubSubTopic) {
-            setConfiguredPubSubTopic(connJson.data.googlePubSubTopic);
-          }
-          if (connJson.data.metadata?.watchStatus) {
-            setWatchStatus(connJson.data.metadata.watchStatus);
-          }
-          if (connJson.data.metadata?.watchExpiration) {
-            setWatchExpiration(connJson.data.metadata.watchExpiration);
-          }
-
-          const resolvedIdentity =
-            connJson.data.displayName ||
-            (connJson.data.metadata?.googleEmail as string) ||
-            '';
-
-          if (validActiveProvider === 'google') {
-            setGoogleEmail(resolvedIdentity);
-            if (fromGoogleOAuth) {
-              setActiveTab('google');
-            }
-          } else if (validActiveProvider === 'mailgun') {
-            setMailgunSenderEmail(resolvedIdentity);
-            if (!fromGoogleOAuth) {
-              setActiveTab('mailgun');
-            }
-          } else {
-            // Neither connected
-            if (rawProvider === 'google' || connJson.data.metadata?.googleEmail) {
-              setGoogleEmail(resolvedIdentity);
-            }
+        );
+        if (connRes.ok) {
+          const json = await connRes.json();
+          connJson = json;
+          if (!fromGoogleOAuth || json.data?.status === 'connected') {
+            break;
           }
         }
+        if (attempts < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 600));
+        }
+      }
+
+      if (connJson && connJson.data) {
+        const status = connJson.data.status || (fromGoogleOAuth ? 'connected' : 'not_connected');
+        setConnectionStatus(status);
+
+        const rawProvider = connJson.data.provider
+          ? String(connJson.data.provider).toLowerCase()
+          : connJson.data.metadata?.googleEmail
+          ? 'google'
+          : (fromGoogleOAuth ? 'google' : null);
+
+        const isConnected = status === 'connected';
+        const validActiveProvider =
+          isConnected && (rawProvider === 'google' || rawProvider === 'mailgun')
+            ? (rawProvider as 'google' | 'mailgun')
+            : null;
+
+        setConnectedProvider(validActiveProvider);
+
+        if (connJson.data.connectedAt) {
+          setConnectedDate(formatDate(connJson.data.connectedAt));
+        } else if (fromGoogleOAuth) {
+          setConnectedDate(formatDate(new Date().toISOString()));
+        } else {
+          setConnectedDate(null);
+        }
+
+        if (connJson.data.domain) {
+          setMailgunDomain(connJson.data.domain);
+        }
+
+        if (connJson.data.googlePubSubWebhookUrl) {
+          setConfiguredPubSubWebhookUrl(connJson.data.googlePubSubWebhookUrl);
+        }
+        if (connJson.data.googlePubSubTopic) {
+          setConfiguredPubSubTopic(connJson.data.googlePubSubTopic);
+        }
+        if (connJson.data.metadata?.watchStatus) {
+          setWatchStatus(connJson.data.metadata.watchStatus);
+        }
+        if (connJson.data.metadata?.watchExpiration) {
+          setWatchExpiration(connJson.data.metadata.watchExpiration);
+        }
+        if (connJson.data.readiness) {
+          setReadiness(connJson.data.readiness as CompanyAutomationReadiness);
+        }
+
+        const resolvedIdentity =
+          connJson.data.displayName ||
+          (connJson.data.metadata?.googleEmail as string) ||
+          connectedEmailParam ||
+          '';
+
+        if (connJson.data.metadata?.lastSyncStats) {
+          const ls = connJson.data.metadata.lastSyncStats as Partial<SyncStats & { approvalRequired?: number }>;
+          const needsReviewTotal = (ls.needsReview ?? 0) || (ls.approvalRequired ?? 0);
+          setSyncStats({
+            checked: ls.checked ?? 0,
+            processed: ls.processed ?? 0,
+            replied: ls.replied ?? 0,
+            skipped: ls.skipped ?? 0,
+            needsReview: needsReviewTotal,
+            failed: ls.failed ?? 0,
+            holdingResponsesSent: ls.holdingResponsesSent ?? 0,
+          });
+        }
+
+        if (validActiveProvider === 'google') {
+          setGoogleEmail(resolvedIdentity);
+          if (fromGoogleOAuth) {
+            setActiveTab('google');
+          }
+        } else if (validActiveProvider === 'mailgun') {
+          setMailgunSenderEmail(resolvedIdentity);
+          if (!fromGoogleOAuth) {
+            setActiveTab('mailgun');
+          }
+        } else {
+          // Neither connected
+          if (rawProvider === 'google' || connJson.data.metadata?.googleEmail || connectedEmailParam) {
+            setGoogleEmail(resolvedIdentity);
+          }
+        }
+      }
+
+      // Safely replace URL search params without triggering page reload once state has loaded
+      if (typeof window !== 'undefined' && (fromGoogleOAuth || window.location.search.includes('google_') || window.location.search.includes('reauth_'))) {
+        window.history.replaceState({}, document.title, window.location.pathname);
       }
     } catch (err: unknown) {
       if (err instanceof Error) setError(err.message);
@@ -196,10 +281,26 @@ export default function EmailAutomationPage() {
     loadStatus();
   }, [loadStatus]);
 
-  const handleConnectGoogle = () => {
-    if (!companyId) return;
+  const handleConnectGoogle = async () => {
+    let activeCoId = companyId;
+    if (!activeCoId) {
+      try {
+        const meRes = await fetch('/api/auth/me', { cache: 'no-store' });
+        if (meRes.ok) {
+          const meJson = await meRes.json();
+          activeCoId = meJson.data?.company?.id;
+          if (activeCoId) setCompanyId(activeCoId);
+        }
+      } catch {
+        // ignore
+      }
+    }
+    if (!activeCoId) {
+      setError('Unable to resolve company workspace. Please refresh the page and try again.');
+      return;
+    }
     setConnecting(true);
-    window.location.href = `/api/integrations/google/start?companyId=${encodeURIComponent(companyId)}`;
+    window.location.href = `/api/integrations/google/start?companyId=${encodeURIComponent(activeCoId)}`;
   };
 
   const handleDisconnectGoogle = async () => {
@@ -229,6 +330,36 @@ export default function EmailAutomationPage() {
     }
   };
 
+  const handleToggleWorkspaceActivation = async (enabled: boolean) => {
+    if (!companyId) return;
+    try {
+      setTogglingActivation(true);
+      setError(null);
+      setSuccessMsg(null);
+      const res = await fetch(`/api/companies/${companyId}/automations/email/activation`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || 'Failed to update email automation activation status.');
+      }
+      if (json.data) {
+        setReadiness(json.data as CompanyAutomationReadiness);
+      }
+      setSuccessMsg(
+        enabled
+          ? 'Email automation is now ENABLED and actively monitoring your connected mailbox.'
+          : 'Email automation has been turned OFF for your workspace.'
+      );
+    } catch (err) {
+      if (err instanceof Error) setError(err.message);
+    } finally {
+      setTogglingActivation(false);
+    }
+  };
+
   const handleSyncGoogle = async () => {
     if (!companyId) return;
     try {
@@ -248,8 +379,19 @@ export default function EmailAutomationPage() {
 
       const s = json.data?.summary;
       if (s) {
+        const needsReviewTotal = (s.needsReview ?? 0) || (s.approvalRequired ?? 0);
+        const holdingAcks = s.holdingResponsesSent ?? 0;
+        setSyncStats({
+          checked: s.checked ?? 0,
+          processed: s.processed ?? 0,
+          replied: s.replied ?? 0,
+          skipped: s.skipped ?? 0,
+          needsReview: needsReviewTotal,
+          failed: s.failed ?? 0,
+          holdingResponsesSent: holdingAcks,
+        });
         setSuccessMsg(
-          `Inbox checked: ${s.checked} checked, ${s.replied} replied, ${s.skipped} skipped, ${s.failed} failed.`
+          `Inbox checked: ${s.checked} checked, ${s.processed ?? 0} processed, ${s.replied} replied, ${s.skipped} skipped, ${needsReviewTotal} needs review${holdingAcks > 0 ? ` (${holdingAcks} holding acks)` : ''}, ${s.failed} failed.`
         );
       } else {
         setSuccessMsg(`Inbox checked. ${json.data?.syncedCount ?? 0} unread messages processed.`);
@@ -331,22 +473,22 @@ export default function EmailAutomationPage() {
       : null;
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
+    <div className="min-h-screen bg-[#060913] text-slate-100 flex flex-col ambient-bg relative overflow-x-clip">
       <Navbar />
 
-      <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6">
+      <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6 relative z-10">
         <div className="flex items-center gap-2 text-xs text-slate-400">
-          <Link href="/dashboard" className="hover:text-white flex items-center gap-1">
+          <Link href="/dashboard" className="hover:text-purple-400 flex items-center gap-1.5 transition-colors">
             <ArrowLeft className="h-3.5 w-3.5" /> Back to Dashboard
           </Link>
-          <span>/</span>
-          <span className="text-slate-200">Email Automation</span>
+          <span className="text-slate-600">/</span>
+          <span className="text-slate-200 font-medium">Email Automation</span>
         </div>
 
         {/* Page Header */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-800 pb-5">
-          <div className="flex items-center gap-3">
-            <div className="p-2.5 rounded-xl border border-indigo-500/20 bg-indigo-500/10 text-indigo-400">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-white/[0.08] pb-5">
+          <div className="flex items-center gap-3.5">
+            <div className="p-3 rounded-2xl border border-purple-500/20 bg-purple-500/10 text-purple-400 shadow-lg shadow-purple-500/5">
               <Mail className="h-6 w-6" />
             </div>
             <div>
@@ -356,9 +498,9 @@ export default function EmailAutomationPage() {
                 </h1>
                 <Badge
                   variant="outline"
-                  className={`text-[11px] font-mono ${activeProviderName
-                      ? 'border-indigo-500/30 text-indigo-300 bg-indigo-950/40'
-                      : 'border-slate-700 text-slate-400 bg-slate-900'
+                  className={`text-[11px] font-mono px-2.5 py-0.5 rounded-full ${activeProviderName
+                      ? 'border-purple-500/30 text-purple-300 bg-purple-950/40 shadow-sm shadow-purple-950/40'
+                      : 'border-white/[0.08] text-slate-400 bg-white/[0.02]'
                     }`}
                 >
                   Provider: {activeProviderName || 'Not Connected'}
@@ -370,14 +512,14 @@ export default function EmailAutomationPage() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2.5">
             {/* Access Status Badge */}
             {isAccessActive ? (
-              <Badge variant="success" className="text-xs flex items-center gap-1 font-semibold">
+              <Badge variant="success" className="text-xs flex items-center gap-1.5 px-3 py-1">
                 <CheckCircle2 className="h-3.5 w-3.5" /> Access Active
               </Badge>
             ) : (
-              <Badge variant="outline" className="text-xs flex items-center gap-1 text-slate-400 border-slate-700 bg-slate-900">
+              <Badge variant="outline" className="text-xs flex items-center gap-1.5 px-3 py-1 text-slate-400 border-white/[0.08] bg-[#0c1222]/80">
                 <Lock className="h-3.5 w-3.5 text-amber-400" /> Access Locked
               </Badge>
             )}
@@ -385,15 +527,15 @@ export default function EmailAutomationPage() {
             {/* Connection Status Badge */}
             {isAccessActive && (
               <span
-                className={`text-xs px-2.5 py-1 rounded-md border font-medium ${connectionStatus === 'connected'
-                    ? 'bg-emerald-950/40 text-emerald-400 border-emerald-500/30'
+                className={`text-xs px-3 py-1 rounded-full border font-medium ${connectionStatus === 'connected'
+                    ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30 shadow-sm shadow-emerald-500/10'
                     : connectionStatus === 'pending'
-                      ? 'bg-sky-950/40 text-sky-400 border-sky-500/30'
+                      ? 'bg-sky-500/10 text-sky-300 border-sky-500/30'
                       : connectionStatus === 'disconnected'
-                        ? 'bg-slate-900 text-slate-400 border-slate-700'
+                        ? 'bg-slate-900/80 text-slate-400 border-white/[0.08]'
                         : connectionStatus === 'error'
-                          ? 'bg-rose-950/40 text-rose-400 border-rose-500/30'
-                          : 'bg-amber-950/40 text-amber-400 border-amber-500/30'
+                          ? 'bg-rose-500/10 text-rose-300 border-rose-500/30'
+                          : 'bg-amber-500/10 text-amber-300 border-amber-500/30'
                   }`}
               >
                 {connectionStatus === 'connected'
@@ -412,15 +554,15 @@ export default function EmailAutomationPage() {
 
         {/* Diagnostic / Error Banners */}
         {error && (
-          <div className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-400 text-xs flex items-center gap-2">
-            <AlertCircle className="h-4 w-4 shrink-0" />
+          <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-300 text-xs flex items-center gap-2.5">
+            <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />
             <span>{error}</span>
           </div>
         )}
 
         {successMsg && (
-          <div className="p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-xs flex items-center gap-2">
-            <CheckCircle2 className="h-4 w-4 shrink-0" />
+          <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-300 text-xs flex items-center gap-2.5">
+            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
             <span>{successMsg}</span>
           </div>
         )}
@@ -428,22 +570,22 @@ export default function EmailAutomationPage() {
         {/* Loading Spinner Skeleton when initial fetch is running */}
         {loading && !companyId && (
           <div className="p-12 text-center text-slate-400 text-sm flex flex-col items-center gap-3">
-            <RefreshCw className="h-6 w-6 animate-spin text-indigo-400" />
+            <RefreshCw className="h-6 w-6 animate-spin text-purple-400" />
             <span>Loading email automation settings...</span>
           </div>
         )}
 
         {/* AI Testing Playground Quick Access Card */}
         {!loading && (
-          <div className="p-4 rounded-xl border border-indigo-500/30 bg-gradient-to-r from-indigo-950/40 via-slate-900/60 to-purple-950/30 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="flex items-center gap-3">
-              <div className="p-2.5 rounded-lg bg-indigo-500/10 border border-indigo-500/20 text-indigo-400 shrink-0">
+          <div className="p-5 rounded-2xl border border-purple-500/30 bg-[#0c1222]/80 backdrop-blur-xl shadow-xl flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex items-center gap-3.5">
+              <div className="p-2.5 rounded-xl bg-purple-500/10 border border-purple-500/20 text-purple-400 shrink-0 shadow-sm shadow-purple-500/10">
                 <Sparkles className="h-5 w-5" />
               </div>
               <div>
                 <div className="flex items-center gap-2">
                   <h3 className="text-sm font-semibold text-white">AI Testing Playground</h3>
-                  <Badge variant="outline" className="text-[10px] text-amber-300 border-amber-500/40 bg-amber-950/50 uppercase tracking-wider font-semibold">
+                  <Badge variant="outline" className="text-[10px] text-amber-300 border-amber-500/40 bg-amber-950/50 uppercase tracking-wider font-semibold rounded-full px-2 py-0.2">
                     Simulation Only
                   </Badge>
                 </div>
@@ -454,7 +596,7 @@ export default function EmailAutomationPage() {
             </div>
             <Link
               href="/dashboard/automations/email/playground"
-              className="inline-flex items-center justify-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white shadow-md shadow-indigo-600/20 transition-all shrink-0"
+              className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold rounded-full bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white shadow-lg shadow-purple-600/25 transition-all shrink-0 hover:scale-[1.02] active:scale-[0.98]"
             >
               Open AI Playground
             </Link>
@@ -463,15 +605,15 @@ export default function EmailAutomationPage() {
 
         {/* Quota Locked Notice Banner */}
         {emailQuota && emailQuota.automationStatus === 'QUOTA_LOCKED' && !loading && (
-          <Card className="p-6 border-amber-500/40 bg-amber-500/10 space-y-4">
+          <Card className="p-6 rounded-2xl border border-amber-500/30 bg-amber-500/10 backdrop-blur-xl shadow-xl space-y-4">
             <div className="flex items-start gap-4">
-              <div className="p-3 rounded-xl bg-amber-500/20 border border-amber-500/30 text-amber-400">
+              <div className="p-3 rounded-2xl bg-amber-500/20 border border-amber-500/30 text-amber-400">
                 <Lock className="h-6 w-6" />
               </div>
               <div className="space-y-1.5 flex-1">
                 <div className="flex items-center gap-2">
                   <h3 className="text-base font-bold text-white">Email automation locked</h3>
-                  <Badge variant="outline" className="text-[10px] text-amber-300 border-amber-500/40 bg-amber-950/50">
+                  <Badge variant="outline" className="text-[10px] text-amber-300 border-amber-500/40 bg-amber-950/50 rounded-full px-2 py-0.2">
                     Monthly AI email limit reached
                   </Badge>
                 </div>
@@ -493,7 +635,7 @@ export default function EmailAutomationPage() {
 
         {/* Quota Overview Strip when not quota-locked */}
         {emailQuota && emailQuota.automationStatus !== 'QUOTA_LOCKED' && !loading && (
-          <div className="p-3.5 rounded-xl border border-slate-800 bg-slate-900/60 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="p-4 rounded-2xl border border-white/[0.08] bg-[#0c1222]/80 backdrop-blur-xl shadow-xl flex flex-wrap items-center justify-between gap-3 text-xs">
             <div className="flex items-center gap-2">
               <span className="text-slate-400">Monthly AI Allowance:</span>
               <span className="font-semibold text-white">{emailQuota.usedCredits} / {emailQuota.monthlyLimit} emails used</span>
@@ -502,7 +644,7 @@ export default function EmailAutomationPage() {
             <div className="flex items-center gap-3">
               <div className="w-28 bg-slate-800 rounded-full h-2 overflow-hidden">
                 <div
-                  className={`h-full rounded-full transition-all ${emailQuota.usagePercentage >= 80 ? 'bg-amber-500' : 'bg-indigo-500'
+                  className={`h-full rounded-full transition-all ${emailQuota.usagePercentage >= 80 ? 'bg-amber-500' : 'bg-purple-500'
                     }`}
                   style={{ width: `${emailQuota.usagePercentage}%` }}
                 />
@@ -516,8 +658,8 @@ export default function EmailAutomationPage() {
 
         {/* State 1: Locked Access */}
         {!isAccessActive && !loading && (
-          <Card className="p-8 border-slate-800 bg-slate-900/60 text-center space-y-4">
-            <div className="w-12 h-12 rounded-2xl bg-amber-500/10 border border-amber-500/20 text-amber-400 flex items-center justify-center mx-auto">
+          <Card className="p-8 rounded-2xl border border-white/[0.08] bg-[#0c1222]/80 backdrop-blur-xl shadow-xl text-center space-y-4">
+            <div className="w-12 h-12 rounded-2xl bg-amber-500/10 border border-amber-500/20 text-amber-400 flex items-center justify-center mx-auto shadow-lg shadow-amber-500/5">
               <Lock className="h-6 w-6" />
             </div>
             <div className="space-y-1">
@@ -527,8 +669,8 @@ export default function EmailAutomationPage() {
               </p>
             </div>
             <Link href="mailto:support@fillflow.io?subject=Activate%20Email%20Automation">
-              <Button variant="outline" size="sm" className="border-slate-700">
-                Request Activation from Admin <ExternalLink className="h-3.5 w-3.5 ml-1.5 text-indigo-400" />
+              <Button variant="outline" size="sm" className="border-white/[0.1] rounded-full">
+                Request Activation from Admin <ExternalLink className="h-3.5 w-3.5 ml-1.5 text-cyan-400" />
               </Button>
             </Link>
           </Card>
@@ -537,14 +679,138 @@ export default function EmailAutomationPage() {
         {/* State 2: Active Access */}
         {isAccessActive && (
           <div className="space-y-6">
+            {/* Company Dataset Readiness & Activation Gate */}
+            {readiness && (
+              <Card
+                className={`p-5 rounded-2xl border backdrop-blur-xl space-y-3 ${
+                  readiness.effectiveAutomationActive
+                    ? 'border-emerald-500/30 bg-emerald-950/15'
+                    : !readiness.companyInfoComplete
+                      ? 'border-amber-500/30 bg-amber-950/15'
+                      : 'border-white/[0.08] bg-[#0c1222]/85'
+                }`}
+              >
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <ShieldCheck
+                        className={`h-4 w-4 ${
+                          readiness.effectiveAutomationActive
+                            ? 'text-emerald-400'
+                            : !readiness.companyInfoComplete
+                              ? 'text-amber-400'
+                              : 'text-indigo-400'
+                        }`}
+                      />
+                      <h2 className="text-sm font-semibold text-white">
+                        Company Dataset & Automation Control
+                      </h2>
+                      <Badge
+                        variant="outline"
+                        className={`text-[10px] ${
+                          readiness.effectiveAutomationActive
+                            ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                            : !readiness.companyInfoComplete
+                              ? 'border-amber-500/30 bg-amber-500/10 text-amber-300'
+                              : 'border-slate-700 bg-slate-800/80 text-slate-300'
+                        }`}
+                      >
+                        {readiness.effectiveAutomationActive
+                          ? 'Automation ON'
+                          : !readiness.companyInfoComplete
+                            ? 'OFF — Company Info Required'
+                            : !readiness.gmailConnected
+                              ? 'OFF — Gmail Not Connected'
+                              : readiness.outboundPaused
+                                ? 'OFF — Outbound Paused'
+                                : 'OFF — Ready to Enable'}
+                      </Badge>
+                    </div>
+                    <p className="text-xs text-slate-300">{readiness.statusReason}</p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {!readiness.companyInfoComplete && (
+                      <Link href="/onboarding">
+                        <Button
+                          type="button"
+                          size="sm"
+                          className="text-xs bg-amber-600 hover:bg-amber-500 text-white"
+                        >
+                          Complete Company Information
+                        </Button>
+                      </Link>
+                    )}
+
+                    {readiness.companyInfoComplete && readiness.gmailConnected && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={togglingActivation}
+                        onClick={() => handleToggleWorkspaceActivation(!readiness.automationEnabledByCompany)}
+                        variant={readiness.automationEnabledByCompany ? 'outline' : 'glow'}
+                        className={`text-xs ${
+                          readiness.automationEnabledByCompany
+                            ? 'border-rose-500/30 text-rose-300 hover:bg-rose-500/10'
+                            : ''
+                        }`}
+                      >
+                        {togglingActivation
+                          ? 'Updating...'
+                          : readiness.automationEnabledByCompany
+                            ? 'Disable Email Automation'
+                            : 'Enable Email Automation'}
+                      </Button>
+                    )}
+                  </div>
+                </div>
+
+                {readiness.missingRequirements.length > 0 && (
+                  <div className="pt-2 border-t border-white/[0.06] text-xs text-amber-200/90 space-y-1">
+                    <div className="font-medium text-amber-300">
+                      Complete the following company information before enabling automation:
+                    </div>
+                    <ul className="list-disc list-inside text-[11px] text-slate-300 space-y-0.5">
+                      {readiness.missingRequirements.map((req) => (
+                        <li key={req}>{req}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 pt-1 text-[11px]">
+                  <div className="px-2.5 py-1.5 rounded-lg bg-slate-950/60 border border-white/[0.06] flex items-center justify-between">
+                    <span className="text-slate-400">Company</span>
+                    <span className="font-semibold text-white">{readiness.categoryCounts.companyDetails}</span>
+                  </div>
+                  <div className="px-2.5 py-1.5 rounded-lg bg-slate-950/60 border border-white/[0.06] flex items-center justify-between">
+                    <span className="text-slate-400">Products</span>
+                    <span className="font-semibold text-white">{readiness.categoryCounts.productsAndServices}</span>
+                  </div>
+                  <div className="px-2.5 py-1.5 rounded-lg bg-slate-950/60 border border-white/[0.06] flex items-center justify-between">
+                    <span className="text-slate-400">Pricing</span>
+                    <span className="font-semibold text-white">{readiness.categoryCounts.pricing}</span>
+                  </div>
+                  <div className="px-2.5 py-1.5 rounded-lg bg-slate-950/60 border border-white/[0.06] flex items-center justify-between">
+                    <span className="text-slate-400">Policies</span>
+                    <span className="font-semibold text-white">{readiness.categoryCounts.policies}</span>
+                  </div>
+                  <div className="px-2.5 py-1.5 rounded-lg bg-slate-950/60 border border-white/[0.06] flex items-center justify-between">
+                    <span className="text-slate-400">Comms/FAQ</span>
+                    <span className="font-semibold text-white">{readiness.categoryCounts.customerCommunication}</span>
+                  </div>
+                </div>
+              </Card>
+            )}
+
             {/* Provider Selector Tabs */}
-            <div className="flex items-center gap-2 border-b border-slate-800 pb-3">
+            <div className="flex items-center gap-2 border-b border-white/[0.08] pb-3">
               <button
                 type="button"
                 onClick={() => setActiveTab('google')}
-                className={`text-xs px-3.5 py-1.5 rounded-lg font-medium transition-colors flex items-center gap-1.5 ${activeTab === 'google'
-                    ? 'bg-indigo-600/20 border border-indigo-500/40 text-indigo-300'
-                    : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'
+                className={`text-xs px-4 py-2 rounded-full font-medium transition-all flex items-center gap-2 ${activeTab === 'google'
+                    ? 'bg-purple-600/20 border border-purple-500/40 text-purple-200 shadow-sm shadow-purple-500/10'
+                    : 'text-slate-400 hover:text-slate-200 hover:bg-white/[0.03] border border-transparent'
                   }`}
               >
                 <svg className="h-3.5 w-3.5" viewBox="0 0 24 24">
@@ -571,9 +837,9 @@ export default function EmailAutomationPage() {
               <button
                 type="button"
                 onClick={() => setActiveTab('mailgun')}
-                className={`text-xs px-3.5 py-1.5 rounded-lg font-medium transition-colors flex items-center gap-1.5 ${activeTab === 'mailgun'
-                    ? 'bg-purple-600/20 border border-purple-500/40 text-purple-300'
-                    : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'
+                className={`text-xs px-4 py-2 rounded-full font-medium transition-all flex items-center gap-2 ${activeTab === 'mailgun'
+                    ? 'bg-purple-600/20 border border-purple-500/40 text-purple-200 shadow-sm shadow-purple-500/10'
+                    : 'text-slate-400 hover:text-slate-200 hover:bg-white/[0.03] border border-transparent'
                   }`}
               >
                 <Server className="h-3.5 w-3.5 text-purple-400" />
@@ -586,7 +852,8 @@ export default function EmailAutomationPage() {
               <div className="space-y-6">
                 {/* Google Connected Status Card */}
                 {isGoogleConnected ? (
-                  <Card className="p-6 border-slate-800 bg-slate-900/70 space-y-5">
+                  <>
+                    <Card className="p-6 border-slate-800 bg-slate-900/70 space-y-5">
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-800 pb-4">
                       <div className="flex items-center gap-3">
                         <div className="w-10 h-10 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 flex items-center justify-center">
@@ -732,7 +999,117 @@ export default function EmailAutomationPage() {
                       )}
                     </div>
                   </Card>
-                ) : (
+
+                  {/* Processing Statistics Breakdown */}
+                  {syncStats && (
+                    <div className="space-y-3 pt-2">
+                      <div className="flex items-center justify-between">
+                        <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+                          <TrendingUp className="h-4 w-4 text-purple-400" />
+                          Processing Statistics & Outcomes
+                        </h3>
+                        <span className="text-[11px] text-slate-400">
+                          Actual database processing results
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+                        {/* Checked */}
+                        <Card className="p-3.5 border border-white/[0.08] bg-[#0c1222]/80 backdrop-blur-xl">
+                          <span className="text-[11px] text-slate-400 block mb-1">Emails Checked</span>
+                          <div className="text-xl font-bold text-white flex items-center gap-1.5">
+                            <Mail className="h-4 w-4 text-slate-400" />
+                            {syncStats.checked}
+                          </div>
+                          <span className="text-[10px] text-slate-500 block mt-1">Total scanned</span>
+                        </Card>
+
+                        {/* Successfully Processed */}
+                        <Card className="p-3.5 border border-emerald-500/20 bg-emerald-950/10 backdrop-blur-xl">
+                          <span className="text-[11px] text-emerald-400/80 block mb-1">Processed</span>
+                          <div className="text-xl font-bold text-emerald-300 flex items-center gap-1.5">
+                            <CheckCircle className="h-4 w-4 text-emerald-400" />
+                            {syncStats.processed}
+                          </div>
+                          <span className="text-[10px] text-emerald-500/80 block mt-1">Inquiries qualified</span>
+                        </Card>
+
+                        {/* Replies Sent */}
+                        <Card className="p-3.5 border border-cyan-500/20 bg-cyan-950/10 backdrop-blur-xl">
+                          <span className="text-[11px] text-cyan-400/80 block mb-1">Replies Sent</span>
+                          <div className="text-xl font-bold text-cyan-300 flex items-center gap-1.5">
+                            <Send className="h-4 w-4 text-cyan-400" />
+                            {syncStats.replied}
+                          </div>
+                          <span className="text-[10px] text-cyan-500/80 block mt-1">Outbound sent</span>
+                        </Card>
+
+                        {/* Skipped (Clickable) */}
+                        <Card
+                          onClick={() => {
+                            setSkippedFilter('ALL');
+                            const el = document.getElementById('skipped-messages-section');
+                            if (el) el.scrollIntoView({ behavior: 'smooth' });
+                          }}
+                          className="p-3.5 border border-purple-500/20 bg-purple-950/10 backdrop-blur-xl cursor-pointer hover:border-purple-500/40 hover:bg-purple-950/20 transition-all group"
+                          title="Click to view skipped messages"
+                        >
+                          <span className="text-[11px] text-purple-400/80 block mb-1 group-hover:text-purple-300 flex items-center justify-between">
+                            <span>Skipped</span>
+                            <span className="text-[9px] underline">View &rarr;</span>
+                          </span>
+                          <div className="text-xl font-bold text-purple-300 flex items-center gap-1.5">
+                            <Sparkles className="h-4 w-4 text-purple-400" />
+                            {syncStats.skipped}
+                          </div>
+                          <span className="text-[10px] text-purple-400/60 block mt-1">Promotional ads</span>
+                        </Card>
+
+                        {/* Needs Review (Clickable) */}
+                        <Card
+                          onClick={() => {
+                            setSkippedFilter('NEEDS_REVIEW');
+                            const el = document.getElementById('skipped-messages-section');
+                            if (el) el.scrollIntoView({ behavior: 'smooth' });
+                          }}
+                          className="p-3.5 border border-amber-500/20 bg-amber-950/10 backdrop-blur-xl cursor-pointer hover:border-amber-500/40 hover:bg-amber-950/20 transition-all group"
+                          title="Click to view messages requiring review"
+                        >
+                          <span className="text-[11px] text-amber-400/80 block mb-1 group-hover:text-amber-300 flex items-center justify-between">
+                            <span>Needs Review</span>
+                            <span className="text-[9px] underline">Review &rarr;</span>
+                          </span>
+                          <div className="text-xl font-bold text-amber-300 flex items-center gap-1.5">
+                            <HelpCircle className="h-4 w-4 text-amber-400" />
+                            {syncStats.needsReview}
+                          </div>
+                          <span className="text-[10px] text-amber-400/60 block mt-1">Surfaced for human</span>
+                        </Card>
+
+                        {/* Failed */}
+                        <Card className="p-3.5 border border-rose-500/20 bg-rose-950/10 backdrop-blur-xl">
+                          <span className="text-[11px] text-rose-400/80 block mb-1">Failed</span>
+                          <div className="text-xl font-bold text-rose-300 flex items-center gap-1.5">
+                            <XCircle className="h-4 w-4 text-rose-400" />
+                            {syncStats.failed}
+                          </div>
+                          <span className="text-[10px] text-rose-500/80 block mt-1">Quota / errors</span>
+                        </Card>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Dedicated Skipped Messages Section */}
+                  {companyId && (
+                    <SkippedMessagesSection
+                      companyId={companyId}
+                      activeFilter={skippedFilter}
+                      onFilterChange={setSkippedFilter}
+                      onRefreshStats={loadStatus}
+                    />
+                  )}
+                </>
+              ) : (
                   /* Google Not Connected State */
                   <Card className="p-8 border-slate-800 bg-slate-900/60 text-center space-y-6">
                     <div className="w-16 h-16 rounded-2xl bg-indigo-500/10 border border-indigo-500/20 text-indigo-400 flex items-center justify-center mx-auto">
@@ -997,6 +1374,11 @@ export default function EmailAutomationPage() {
                   </div>
                 </Card>
               </div>
+            )}
+
+            {/* Dedicated Conversations Section (Grouped by Thread) */}
+            {companyId && (
+              <EmailConversationsSection companyId={companyId} />
             )}
           </div>
         )}

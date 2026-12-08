@@ -10,7 +10,8 @@ export type EmailClassificationType =
   | 'NEWSLETTER'
   | 'SPAM'
   | 'IRRELEVANT'
-  | 'UNCERTAIN';
+  | 'UNCERTAIN'
+  | 'NEEDS_REVIEW';
 
 // Legacy category alias for backwards compatibility with existing records/tests
 export type EmailClassificationCategory =
@@ -86,6 +87,8 @@ export interface ThreadContext {
   previousIntent?: EmailIntent;
   knownRequirements?: Record<string, unknown>;
   isSameThread?: boolean;
+  isAllowlisted?: boolean;
+  allowlistedSenders?: string[];
 }
 
 export interface ClassificationResult {
@@ -135,6 +138,7 @@ export function mapClassificationToCategory(type: EmailClassificationType): Emai
     case 'NEWSLETTER':
     case 'SPAM':
       return 'spam_or_promotion';
+    case 'NEEDS_REVIEW':
     case 'IRRELEVANT':
     case 'UNCERTAIN':
     default:
@@ -160,6 +164,8 @@ export function mapCategoryToClassification(cat: EmailClassificationCategory | s
       return 'PROMOTIONAL';
     case 'existing_client':
       return 'CUSTOMER_INQUIRY';
+    case 'NEEDS_REVIEW':
+      return 'NEEDS_REVIEW';
     case 'irrelevant':
     case 'IRRELEVANT':
       return 'IRRELEVANT';
@@ -182,7 +188,7 @@ const AUTOMATED_SENDER_PATTERNS = [
   /alert[s]?@/i,
   /news(letter)?@/i,
   /marketing@/i,
-  /promotions?@/i,
+  /promo(tions?)?@/i,
   /campaign[s]?@/i,
   /billing@/i,
   /invoic(e|ing)@/i,
@@ -201,13 +207,89 @@ const AUTOMATED_SENDER_PATTERNS = [
   /digest@/i,
 ];
 
+// Explicit wrong recipient patterns (e.g. addressed to a different known institution, bank, or brand)
+const KNOWN_THIRD_PARTY_ENTITIES = [
+  'bank of america',
+  'wells fargo',
+  'chase bank',
+  'jpmorgan',
+  'citibank',
+  'citi bank',
+  'netflix',
+  'amazon customer service',
+  'apple support',
+  'paypal',
+  'walmart',
+  'target',
+  'uber',
+  'microsoft support',
+  'google cloud support',
+  'irs',
+  'internal revenue service',
+  'social security',
+  'usps customer service',
+  'fedex support',
+  'ups support',
+];
+
+export function detectWrongRecipient(
+  email: ParsedInboundEmail,
+  companyContext?: CompanyContext
+): { isWrong: boolean; certain: boolean; reason?: string } {
+  const subject = (email.subject || '').trim();
+  const text = (email.text || '').trim();
+  const combined = `${subject} ${text}`.toLowerCase();
+  const companyNameLower = (companyContext?.name || '').toLowerCase();
+
+  // 1. Explicit greeting or salutation to another recognized entity/organization
+  for (const entity of KNOWN_THIRD_PARTY_ENTITIES) {
+    if (companyNameLower && companyNameLower.includes(entity)) {
+      continue; // Skip if our own company matches this name
+    }
+    const pattern = new RegExp(`(?:dear|attn|attention|to:?|hello|hi)\\s+${entity}\\b`, 'i');
+    if (pattern.test(combined) || subject.toLowerCase().startsWith(entity)) {
+      return {
+        isWrong: true,
+        certain: true,
+        reason: `Clearly wrong recipient: Email explicitly addressed to third-party entity "${entity}" rather than ${companyContext?.name || 'this company'}.`,
+      };
+    }
+  }
+
+  // 2. Explicit wrong company named in message or stated as wrong recipient
+  if (/\b(sent to the wrong (?:address|email|person)|reached the wrong (?:company|number|address)|wrong recipient)\b/i.test(combined)) {
+    return {
+      isWrong: true,
+      certain: true,
+      reason: 'Clearly wrong recipient: Sender or content explicitly indicates message was sent to the wrong address/company.',
+    };
+  }
+
+  // 3. Ambiguous recipient / salutation to an unknown personal professional identity in a business inbox without active thread context
+  const hasAmbiguousSalutation = /^(?:dear|hi|hello)\s+(?:dr\.?|professor|judge|officer|detective)\s+[a-z]+/i.test(text);
+  if (hasAmbiguousSalutation && companyContext?.industry && !companyContext.industry.toLowerCase().includes('medical') && !companyContext.industry.toLowerCase().includes('legal')) {
+    return {
+      isWrong: true,
+      certain: false,
+      reason: 'Uncertain recipient: Salutation addresses a specific professional title not matching company domain - held for human review.',
+    };
+  }
+
+  return { isWrong: false, certain: false };
+}
+
+// Human support request / problem indicators that distinguish human customer complaints from automated system notifications
+export const HUMAN_SUPPORT_OR_PROBLEM_INDICATORS =
+  /\b(exceeded\s+(?:the\s+)?(?:allowed\s+)?attempts|too\s+many\s+attempts|attempt(?:s)?\s+to\s+enter|invalid\s+(?:verification\s+)?code|trouble\s+(?:with|logging|entering)|cannot\s+(?:log\s*in|sign\s*in|access)|can'?t\s+(?:log\s*in|sign\s*in|access)|unable\s+to\s+(?:log\s*in|sign\s*in|access)|locked\s+out|account\s+(?:is\s+)?locked|not\s+receiving|didn'?t\s+receive|failed\s+to|error|issue|problem|help|support|assistance|please\s+help|urgent|reset\s+(?:my\s+)?password|password\s+reset\s+issue|verification\s+code\s+issue)\b/i;
+
 // Subject patterns for automated / transactional emails (excluding human support inquiries)
 const AUTOMATED_SUBJECT_PATTERNS = [
-  /\b(verification code|security code|login code|one-time password|otp)\b/i,
-  /^(?:re:\s*)*(?:fwd:\s*)*(?:automated:\s*)?(?!.*(?:support|help|issue|problem|ticket|request))\b(password reset|reset your password|confirm your email|verify your account)\b/i,
+  /^(?:your\s+)?(?:verification\s+code|security\s+code|login\s+code|one-time\s+password|otp)(?:\s+(?:is|:|#|\b\d+))?$/i,
+  /\b(?:your\s+one-time\s+password|your\s+verification\s+code\s+is|here\s+is\s+your\s+code)\b/i,
+  /^(?:re:\s*)*(?:fwd:\s*)*(?:automated:\s*)?(?!.*(?:support|help|issue|problem|ticket|request|exceeded|attempt|trouble|unable|cannot|can't))\b(password reset|reset your password|confirm your email|verify your account)\b/i,
   /\b(order confirmation|receipt for|invoice #|your receipt|payment confirmation)\b/i,
   /\b(your invoice is ready|invoice is ready|your payment has been received|payment received)\b/i,
-  /\b(shipping confirmation|shipment update|package delivered|order #|your order has shipped|order shipped)\b/i,
+  /\b(shipping confirmation|shipment update|package delivered|your order has shipped|order shipped)\b/i,
   /\b(automatic reply|out of office|auto-response|vacation responder)\b/i,
   /\b(github notifications|gitlab notification|jira notification|linear notification)\b/i,
   /\b(new sign-in|security alert|suspicious activity|account updated|subscription renewed|your subscription has been renewed)\b/i,
@@ -216,11 +298,20 @@ const AUTOMATED_SUBJECT_PATTERNS = [
 
 // Promotional keywords in subject line
 const PROMOTIONAL_SUBJECT_PATTERNS = [
-  /\b(\d+%\s*off|save\s*\$?\d+|limited time offer|flash sale|black friday|cyber monday)\b/i,
-  /\b(exclusive deal|discount code|coupon code|free trial ending|special discount|special offer)\b/i,
+  /\b(\d+%\s*(?:off|discount)|save\s*\$?\d+|limited[- ]time\s+(?:offer|deal|discount|sale)|flash sale|black friday|cyber monday)\b/i,
+  /\b(exclusive deal|discount code|coupon code|promo(?:tional)?\s+code|free trial ending|special discount|special offer)\b/i,
   /\b(webinar invitation|join our webinar|demo request follow-up)\b/i,
   /\b(50% off our software|discount on software)\b/i,
-  /\b(buy our [a-z\s]+ package today)\b/i,
+  /\b(buy our [a-z\s]+ package today|backlink\s+package|grow\s+your\s+(?:traffic|sales|revenue)\s+\d+x)\b/i,
+];
+
+// Explicit promotional ad-blast patterns in subject or body (distinguishes genuine ad blasts from non-promo newsletters)
+const PROMOTIONAL_AD_BLAST_PATTERNS = [
+  /\b(\d+%\s*(?:off|discount)|promo(?:tional)?\s+code|coupon\s+code|discount\s+code|limited[- ]time\s+(?:offer|deal|discount|sale|\d+%\s*(?:off|discount)))\b/i,
+  /\b(buy\s+[\d,]+\s+[a-z\s]+(?:today|now)|buy\s+now\s+(?:for\s+only|and\s+save)|order\s+today\s+and\s+save|act\s+now\s+for\s+\d+%)\b/i,
+  /\b(for\s+only\s+[\$€£₹]\s*[\d,]+|only\s+[\$€£₹]\s*\d+(?:\.\d{2})?\s*!)\b/i,
+  /\b(grow\s+your\s+(?:traffic|sales|revenue)\s+\d+x|backlink\s+package|high[- ]pr\s+backlinks|seo\s+backlinks\s+package|guaranteed\s+top\s+google\s+ranking|boost\s+your\s+(?:seo|ranking|traffic)\s+today)\b/i,
+  /\b(flash\s+sale|clearance\s+sale|mega\s+sale|exclusive\s+(?:deal|promo|bundle)|special\s+offer\s+ends|claim\s+your\s+(?:discount|free\s+gift))\b/i,
 ];
 
 // Promotional investment scam & prize/lottery patterns in subject or body
@@ -287,6 +378,8 @@ const SERVICE_INQUIRY_PATTERNS = [
   /\b(interested\s+in\s+(your\s+)?([a-z\s]+)?services?)\b/i,
   /\b(inquiry\s+on\s+([a-z\s]+)?(suite|service|platform))\b/i,
   /\b(do\s+you\s+(?:offer|provide|handle|do)|can\s+you\s+provide)\s+([a-z\s]+)?(services?|development|solutions?)\b/i,
+  /\b(do\s+you\s+(?:also\s+)?(?:offer|provide|handle|do)|can\s+you\s+(?:also\s+)?(?:provide|offer|handle|do))\s+([a-z\s]+)?(services?|development|solutions?|photography|photoshoot|videography|plumbing|catering|consulting|repairs?|cleaning|design|audit)\b/i,
+  /\b(do\s+you\s+(?:also\s+)?(?:offer|provide|do|handle)\s+(?:commercial\s+|event\s+|wedding\s+)?(?:photography|photoshoot|videography|plumbing|catering|accounting|legal|cleaning|repairs?))\b/i,
   /\b([a-z\s]+)?(development|consulting|design|service)\s+inquiry\b/i,
 ];
 
@@ -393,6 +486,7 @@ const GENERAL_PROJECT_INQUIRY_PATTERNS = [
 // 7. Customer Support & Technical Issue Inquiries
 const CUSTOMER_SUPPORT_PATTERNS = [
   /\b(having (?:an? )?(?:issue|problem|bug|trouble|error) with|account (?:is )?locked|locked out( of)?|unable to log in|can't log in|cannot log in)\b/i,
+  /\b(exceeded\s+(?:the\s+)?(?:allowed\s+)?attempts|too\s+many\s+attempts|attempt(?:s)?\s+to\s+enter|invalid\s+(?:verification\s+)?code|verification\s+code\s+(?:issue|error|problem|failed|not\s+working|help)|trouble\s+with\s+(?:verification|logging\s*in|login)|code\s+(?:is\s+)?expired|not\s+receiving\s+(?:the\s+)?(?:code|otp)|access\s+(?:my\s+)?account)\b/i,
   /\b(system is down|portal is down|portal (?:is )?broken|dashboard (?:error|not loading|broken)|need technical support|troubleshoot(?:ing)?|support request|throwing an error|throwing errors)\b/i,
   /\b(something is wrong with|not working (?:properly|as expected)|facing an issue|technical assistance)\b/i,
 ];
@@ -446,6 +540,234 @@ const EVENT_ORGANIZER_PATTERNS = [
   /\b(?:corporate\s+event\s+planner|anniversary\s+event|birthday\s+event\s+planner)\b/i,
 ];
 
+// 16. Delivery & Availability Inquiry Patterns
+const DELIVERY_AND_AVAILABILITY_PATTERNS = [
+  /\b(?:available\s+for\s+delivery|do\s+you\s+deliver|can\s+you\s+deliver|delivery\s+(?:available|areas?|locations?|radius|charges?|fees?|timings?))\b/i,
+  /\b(?:deliver\s+to\s+[a-z0-9\s,]+|delivery\s+to\s+[a-z0-9\s,]+|deliver\s+by\s+[a-z0-9\s,]+)\b/i,
+  /\b(?:availability\s+for|are\s+you\s+available\s+on|is\s+it\s+available\s+for|can\s+we\s+get\s+this\s+delivered)\b/i,
+  /\b(?:same-day\s+delivery|next-day\s+delivery|express\s+delivery|delivery\s+schedule)\b/i,
+  /\b(?:delivery\s+options?|delivery\s+policy|delivering\s+to)\b/i,
+];
+
+// 17. Order & Booking Inquiries Across Retail / Food / Services
+const ORDER_INQUIRY_PATTERNS = [
+  /\b(?:order|ordering|place\s+an\s+order|how\s+to\s+order|want\s+to\s+order|like\s+to\s+order|can\s+i\s+order)\b/i,
+  /\b(?:book|booking|reserve|reservation|schedule\s+a\s+booking)\b/i,
+  /\b(?:custom\s+order|bulk\s+order|event\s+order|corporate\s+order)\b/i,
+  /\b(?:order\s*#\s*[a-z0-9]+|order\s+number|tracking\s+number|where\s+is\s+my\s+order|status\s+of\s+(?:my\s+)?order)\b/i,
+];
+
+export function hasGenuineCustomerInquirySignal(
+  subject: string,
+  body: string
+): { matches: boolean; reason?: string; intent?: EmailIntent } {
+  const cleanSubject = (subject || '').trim();
+  const cleanBody = (body || '').trim();
+
+  // Check food/cake order patterns
+  for (const p of FOOD_ORDER_PATTERNS) {
+    if (p.test(cleanSubject) || p.test(cleanBody)) {
+      return { matches: true, reason: 'Food/cake order inquiry detected', intent: 'service_inquiry' };
+    }
+  }
+
+  // Check pricing inquiry patterns
+  for (const p of PRICING_INQUIRY_PATTERNS) {
+    if (p.test(cleanSubject) || p.test(cleanBody)) {
+      return { matches: true, reason: 'Pricing or quotation inquiry detected', intent: 'pricing_request' };
+    }
+  }
+
+  // Check delivery & availability patterns
+  for (const p of DELIVERY_AND_AVAILABILITY_PATTERNS) {
+    if (p.test(cleanSubject) || p.test(cleanBody)) {
+      return { matches: true, reason: 'Delivery or availability inquiry detected', intent: 'service_inquiry' };
+    }
+  }
+
+  // Check order & booking inquiry patterns
+  for (const p of ORDER_INQUIRY_PATTERNS) {
+    if (p.test(cleanSubject) || p.test(cleanBody)) {
+      return { matches: true, reason: 'Order or booking inquiry detected', intent: 'service_inquiry' };
+    }
+  }
+
+  // Check service inquiry patterns
+  for (const p of SERVICE_INQUIRY_PATTERNS) {
+    if (p.test(cleanSubject) || p.test(cleanBody)) {
+      return { matches: true, reason: 'Service capability inquiry detected', intent: 'service_inquiry' };
+    }
+  }
+
+  // Check meeting inquiry patterns (exclude delivery, food, cake, and order scheduling)
+  const isOrderOrDeliveryContext =
+    /\b(?:delivery|deliver|shipping|ship|dispatch|courier|order|ordering|cake|cakes|bakery|cupcake|cupcakes|pastr(?:y|ies)|food|catering)\b/i.test(cleanSubject) ||
+    /\b(?:delivery|deliver|shipping|ship|dispatch|courier|order|ordering|cake|cakes|bakery|cupcake|cupcakes|pastr(?:y|ies)|food|catering)\b/i.test(cleanBody);
+
+  if (!isOrderOrDeliveryContext) {
+    for (const p of MEETING_INQUIRY_PATTERNS) {
+      if (p.test(cleanSubject) || p.test(cleanBody)) {
+        return { matches: true, reason: 'Meeting or discussion request detected', intent: 'meeting_request' };
+      }
+    }
+  }
+
+  // Check project inquiry patterns
+  for (const p of GENERAL_PROJECT_INQUIRY_PATTERNS) {
+    if (p.test(cleanSubject) || p.test(cleanBody)) {
+      return { matches: true, reason: 'Project requirement inquiry detected', intent: 'project_request' };
+    }
+  }
+
+  // Check partnership inquiry patterns
+  for (const p of PARTNERSHIP_INQUIRY_PATTERNS) {
+    if (p.test(cleanSubject) || p.test(cleanBody)) {
+      return { matches: true, reason: 'Business partnership inquiry detected', intent: 'partnership' };
+    }
+  }
+
+  // Check investment inquiry patterns
+  for (const p of INVESTMENT_INQUIRY_PATTERNS) {
+    if (p.test(cleanSubject) || p.test(cleanBody)) {
+      return { matches: true, reason: 'Strategic investment inquiry detected', intent: 'investment' };
+    }
+  }
+
+  // Check customer support patterns
+  for (const p of CUSTOMER_SUPPORT_PATTERNS) {
+    if (p.test(cleanSubject) || p.test(cleanBody)) {
+      return { matches: true, reason: 'Customer support or technical issue detected', intent: 'customer_support' };
+    }
+  }
+
+  // Check event planning patterns
+  for (const p of EVENT_ORGANIZER_PATTERNS) {
+    if (p.test(cleanSubject) || p.test(cleanBody)) {
+      return { matches: true, reason: 'Event planning inquiry detected', intent: 'service_inquiry' };
+    }
+  }
+
+  // Check consultation patterns
+  for (const p of CONSULTATION_PATTERNS) {
+    if (p.test(cleanSubject) || p.test(cleanBody)) {
+      return { matches: true, reason: 'Consultation request detected', intent: 'consultation' };
+    }
+  }
+
+  return { matches: false };
+}
+
+// 18. Invoices & Ordinary Business Correspondence (interactive confirmations, contracts, billing inquiries)
+const INVOICE_AND_BUSINESS_CORRESPONDENCE_PATTERNS = [
+  /\b(?:please\s+confirm\s+(?:receipt|that|whether|if|you\s+received)|could\s+you\s+(?:please\s+)?confirm\s+(?:receipt|that|whether|if|you\s+received)|kindly\s+confirm\s+receipt)\b/i,
+  /\b(?:monthly\s+maintenance\s+confirmation|active\s+(?:cloud\s+)?retainer|retainer\s+(?:invoice|agreement|renewal)|purchase\s+order\s*#?\s*[a-z0-9-]+|statement\s+of\s+work)\b/i,
+  /\b(?:(?:attached|enclosed)\s+(?:please\s+find|is)\s+(?:our|the|an?)\s+(?:invoice|statement|contract|agreement|proposal|sow|purchase\s+order|po))\b/i,
+  /\binvoice\s*#?\s*[a-z0-9-]+\b(?=[\s\S]*\b(?:confirm|received|review|advise|payment|retainer|maintenance|question|status|clarify|pending|overdue|dispute)\b)/i,
+  /\b(?:following\s+up\s+on\s+(?:our|the|my)\s+(?:previous\s+|last\s+)?(?:email|message|invoice|contract|proposal|order|request|ticket)|regarding\s+(?:our|your|the)\s+(?:invoice|retainer|account|contract|agreement|order|project|shipment|proposal|ticket|maintenance))\b/i,
+  /\b(?:billing\s+dispute|overcharged|refund\s+request|refund\s+status|where\s+is\s+my\s+money|second\s+contact.*order)\b/i,
+  /\b(?:partnership\s+(?:inquiry|enquiry|discussion|proposal|opportunity)|partner\s+with\s+your\s+company|co-?marketing\s+(?:proposal|opportunity)|strategic\s+alliance)\b/i,
+];
+
+/**
+ * Broad legitimate business correspondence detector used so complaints, partnership enquiries,
+ * invoices, customer enquiries, and ordinary business messages are NEVER skipped merely due
+ * to NEWSLETTER/SPAM/PROMOTIONAL headers or labels.
+ */
+export function hasLegitimateBusinessCorrespondenceSignal(
+  subject: string,
+  body: string
+): { matches: boolean; reason?: string; intent?: EmailIntent } {
+  const cleanSubject = (subject || '').trim();
+  const cleanBody = (body || '').trim();
+  const combined = `${cleanSubject}\n${cleanBody}`;
+
+  const directInquiry = hasGenuineCustomerInquirySignal(cleanSubject, cleanBody);
+  if (directInquiry.matches) {
+    return directInquiry;
+  }
+
+  for (const p of COMPLAINT_PATTERNS) {
+    if (p.test(cleanSubject) || p.test(cleanBody)) {
+      return { matches: true, reason: 'Customer complaint or refund escalation detected', intent: 'complaint' };
+    }
+  }
+
+  for (const p of NEGOTIATION_PATTERNS) {
+    if (p.test(cleanSubject) || p.test(cleanBody)) {
+      return { matches: true, reason: 'Commercial negotiation inquiry detected', intent: 'negotiation' };
+    }
+  }
+
+  for (const p of PRODUCT_INQUIRY_PATTERNS) {
+    if (p.test(cleanSubject) || p.test(cleanBody)) {
+      return { matches: true, reason: 'Product inquiry detected', intent: 'product_inquiry' };
+    }
+  }
+
+  for (const p of WORKFLOW_AUTOMATION_PATTERNS) {
+    if (p.test(cleanSubject) || p.test(cleanBody)) {
+      return { matches: true, reason: 'Workflow or delivery inquiry detected', intent: 'service_inquiry' };
+    }
+  }
+
+  for (const p of VENDOR_INQUIRY_PATTERNS) {
+    if (p.test(cleanSubject) || p.test(cleanBody)) {
+      return { matches: true, reason: 'Vendor business inquiry detected', intent: 'vendor_inquiry' };
+    }
+  }
+
+  for (const p of INVOICE_AND_BUSINESS_CORRESPONDENCE_PATTERNS) {
+    if (p.test(combined)) {
+      const intent: EmailIntent = /\b(refund|complaint|dispute|overcharged|where\s+is\s+my\s+money)\b/i.test(combined)
+        ? 'complaint'
+        : /\b(partner|partnership|co-?marketing|alliance)\b/i.test(combined)
+        ? 'partnership'
+        : 'other_legitimate_business';
+      return { matches: true, reason: 'Legitimate business correspondence or invoice confirmation detected', intent };
+    }
+  }
+
+  return { matches: false };
+}
+
+/**
+ * Detects genuine advertisements, promotional blasts, and unsolicited commercial offers.
+ * Ensures marketing/discount blasts are skipped even if sent via newsletter senders or footers,
+ * while leaving non-promotional newsletters and customer negotiations intact.
+ */
+export function hasPromotionalAdvertisementSignal(
+  email: ParsedInboundEmail
+): { matches: boolean; reason?: string } {
+  const subject = (email.subject || '').trim();
+  const body = (email.text || '').trim();
+  const combined = `${subject}\n${body}`;
+  const correspondence = hasLegitimateBusinessCorrespondenceSignal(subject, body);
+  if (correspondence.matches) {
+    return { matches: false };
+  }
+
+  const hasNegotiationContext = NEGOTIATION_PATTERNS.some((p) => p.test(combined));
+  for (const pattern of PROMOTIONAL_SUBJECT_PATTERNS) {
+    if (pattern.test(subject) || (pattern.test(body) && !hasNegotiationContext)) {
+      return { matches: true, reason: `Promotional subject/body pattern matched: "${subject}"` };
+    }
+  }
+
+  for (const pattern of PROMOTIONAL_AD_BLAST_PATTERNS) {
+    if (pattern.test(subject) || (pattern.test(body) && !hasNegotiationContext)) {
+      return { matches: true, reason: 'Promotional advertisement blast pattern matched' };
+    }
+  }
+
+  for (const pattern of INVESTMENT_SPAM_PATTERNS) {
+    if (pattern.test(combined)) {
+      return { matches: true, reason: 'Unsolicited promotional spam/scam pattern matched' };
+    }
+  }
+
+  return { matches: false };
+}
+
 function hasPlausibleBusinessSignal(email: ParsedInboundEmail, combinedText: string): boolean {
   const text = combinedText.toLowerCase();
 
@@ -464,7 +786,7 @@ function hasPlausibleBusinessSignal(email: ParsedInboundEmail, combinedText: str
   }
 
   // Must contain commercial/business interaction intent
-  const businessSignals = /\b(services?|project|partnership|partner|invest|investment|funding|strategic\s+funding|proposal|quotation|quote|pricing|contract|hire|hiring|collaborat(e|ion)|consulting|meeting|call|discuss|portfolio|work\s+with\s+you|refer\s+clients?)\b/i;
+  const businessSignals = /\b(services?|project|partnership|partner|invest|investment|funding|strategic\s+funding|proposal|quotation|quote|pricing|contract|hire|hiring|collaborat(e|ion)|consulting|meeting|call|discuss|portfolio|work\s+with\s+you|refer\s+clients?|orders?|ordering|cake|cupcakes?|delivery|deliver|availability|book|booking)\b/i;
   return businessSignals.test(text);
 }
 
@@ -475,7 +797,8 @@ function hasPlausibleBusinessSignal(email: ParsedInboundEmail, combinedText: str
  */
 export function classifyDeterministically(
   email: ParsedInboundEmail,
-  threadContext?: ThreadContext
+  threadContext?: ThreadContext,
+  companyContext?: CompanyContext
 ): ClassificationResult | null {
   const metadata = (email.metadata as Record<string, unknown>) || {};
   const rawLabels = metadata.labelIds || metadata.labels || metadata.gmailLabels;
@@ -509,11 +832,48 @@ export function classifyDeterministically(
     };
   }
 
+  // Check for clearly wrong recipient or ambiguous recipient
+  const effectiveCompanyContext = companyContext || threadContext?.companyContext;
+  const wrongRecipientCheck = detectWrongRecipient(email, effectiveCompanyContext);
+  if (wrongRecipientCheck.isWrong) {
+    if (wrongRecipientCheck.certain) {
+      return {
+        classification: 'IRRELEVANT',
+        category: 'irrelevant',
+        reason: wrongRecipientCheck.reason || 'Clearly wrong recipient: Email intended for another entity.',
+        confidence: 0.98,
+        deterministic: true,
+        requiresReply: false,
+        intent: 'spam_promo',
+      };
+    } else {
+      return {
+        classification: 'NEEDS_REVIEW',
+        category: 'irrelevant',
+        reason: wrongRecipientCheck.reason || 'Uncertain recipient: Ambiguous addressing requiring human review.',
+        confidence: 0.60,
+        deterministic: true,
+        requiresReply: false,
+        intent: 'unknown',
+      };
+    }
+  }
+
   // Normalize headers map to lowercase keys
   const headersLower: Record<string, string> = {};
   for (const [k, v] of Object.entries(rawHeaders)) {
     headersLower[k.toLowerCase()] = String(v).toLowerCase();
   }
+
+  const sender = (email.sender || '').toLowerCase().trim();
+  const subject = (email.subject || '').trim();
+  const trimmedBody = (email.text || '').trim();
+  const fullContent = `${subject} ${trimmedBody}`.trim();
+  const isHardNoReply = /^(noreply|no-reply|donotreply|do-not-reply|mailer-daemon|postmaster)@/i.test(sender);
+  const correspondenceSignal = hasLegitimateBusinessCorrespondenceSignal(subject, trimmedBody);
+  const hasHumanSupportProblem = HUMAN_SUPPORT_OR_PROBLEM_INDICATORS.test(fullContent);
+  const preserveAsCorrespondence = (hasHumanSupportProblem || correspondenceSignal.matches) && !isHardNoReply;
+  const promoAdSignal = hasPromotionalAdvertisementSignal(email);
 
   // =========================================================================
   // LAYER 1: DETERMINISTIC NON-INQUIRY FILTERING (0 GEMINI CALLS, 0 QUOTA)
@@ -543,6 +903,17 @@ export function classifyDeterministically(
     }
 
     if (labelSet.has('CATEGORY_PROMOTIONS')) {
+      if (preserveAsCorrespondence) {
+        return {
+          classification: 'CUSTOMER_INQUIRY',
+          category: 'client_inquiry',
+          reason: `${correspondenceSignal.reason || 'Human support request'} (preserved despite CATEGORY_PROMOTIONS label)`,
+          confidence: 0.92,
+          deterministic: true,
+          requiresReply: true,
+          intent: hasHumanSupportProblem ? 'customer_support' : (correspondenceSignal.intent || 'general_inquiry'),
+        };
+      }
       return {
         classification: 'PROMOTIONAL',
         category: 'spam_or_promotion',
@@ -577,36 +948,91 @@ export function classifyDeterministically(
     }
   }
 
-  // 2. RFC Bulk / Mailing List Headers
-  if (
+  // 2. RFC Bulk / Mailing List Headers - Smart Non-Aggressive Evaluation
+  const hasMailingListHeaders = Boolean(
     headersLower['list-unsubscribe'] ||
     headersLower['list-unsubscribe-post'] ||
     headersLower['list-id'] ||
     headersLower['list-post'] ||
     headersLower['list-owner'] ||
-    headersLower['list-help']
-  ) {
-    return {
-      classification: 'NEWSLETTER',
-      category: 'spam_or_promotion',
-      reason: 'Mailing list headers present (List-Unsubscribe/List-ID)',
-      confidence: 0.99,
-      deterministic: true,
-      requiresReply: false,
-      intent: 'spam_promo',
-    };
-  }
+    headersLower['list-help'] ||
+    (headersLower['precedence'] && ['bulk', 'list', 'junk'].includes(headersLower['precedence'].trim()))
+  );
 
-  const precedence = headersLower['precedence'];
-  if (precedence && ['bulk', 'list', 'junk'].includes(precedence.trim())) {
+  if (hasMailingListHeaders) {
+    const isAllowlisted = Boolean(
+      threadContext?.isAllowlisted ||
+      (metadata.isAllowlisted as boolean) ||
+      (Array.isArray(threadContext?.allowlistedSenders) &&
+        email.sender &&
+        threadContext.allowlistedSenders.includes(extractEmailAddress(email.sender)))
+    );
+
+    if (isAllowlisted || preserveAsCorrespondence) {
+      return {
+        classification: 'CUSTOMER_INQUIRY',
+        category: 'client_inquiry',
+        reason: correspondenceSignal.reason
+          ? `${correspondenceSignal.reason} (genuine correspondence identified despite mailing-list headers)`
+          : hasHumanSupportProblem
+          ? 'Human support request identified despite mailing-list headers'
+          : 'Allowlisted sender customer inquiry (mailing-list headers bypassed)',
+        confidence: isAllowlisted ? 0.95 : 0.90,
+        deterministic: true,
+        requiresReply: true,
+        intent: hasHumanSupportProblem ? 'customer_support' : (correspondenceSignal.intent || 'general_inquiry'),
+      };
+    }
+
+    // Promotional ad blasts on mailing-list headers must be classified as PROMOTIONAL (skipped),
+    // distinct from non-promotional editorial/partner newsletters.
+    if (promoAdSignal.matches) {
+      return {
+        classification: 'PROMOTIONAL',
+        category: 'spam_or_promotion',
+        reason: `Mailing list headers with promotional advertisement content matched (${promoAdSignal.reason})`,
+        confidence: 0.98,
+        deterministic: true,
+        requiresReply: false,
+        intent: 'spam_promo',
+      };
+    }
+
+    // Inspect content to confirm if it is a non-promotional newsletter vs. ambiguous
+    const subText = subject;
+    const bText = trimmedBody.toLowerCase();
+    const isExplicitNewsletter =
+      NEWSLETTER_SUBJECT_PATTERNS.some((p) => p.test(subText)) ||
+      /\b(issue\s*#?\d+|edition\s*#?\d+|weekly\s+digest|newsletter|roundup|weekly\s+summary|monthly\s+update)\b/i.test(subText) ||
+      /\b(weekly\s+digest|weekly\s+summary|tech\s+digest|daily\s+digest|monthly\s+digest)\b/i.test(bText) ||
+      /\bunsubscribe\b/i.test(bText) ||
+      bText.includes('you are receiving this email because you subscribed') ||
+      bText.includes('manage your email preferences') ||
+      bText.includes('opt out') ||
+      bText.includes('view this email in your browser');
+
+    if (isExplicitNewsletter) {
+      return {
+        classification: 'NEWSLETTER',
+        category: 'spam_or_promotion',
+        reason: 'Mailing list headers and non-promotional newsletter content matched',
+        confidence: 0.98,
+        deterministic: true,
+        requiresReply: false,
+        intent: 'spam_promo',
+      };
+    }
+
+    // If ambiguous (headers present without clear promotional signals and without known inquiry pattern):
+    // Mark as NEEDS_REVIEW instead of silently discarding!
     return {
-      classification: 'PROMOTIONAL',
-      category: 'spam_or_promotion',
-      reason: `Precedence header indicates bulk/list mail (${precedence})`,
-      confidence: 0.98,
+      classification: 'NEEDS_REVIEW',
+      category: 'irrelevant',
+      reason: 'Mailing list headers present with ambiguous intent - marked for review',
+      confidence: 0.65,
       deterministic: true,
       requiresReply: false,
-      intent: 'spam_promo',
+      intent: 'unknown',
     };
   }
 
@@ -639,12 +1065,20 @@ export function classifyDeterministically(
     headersLower['x-campaign'] ||
     headersLower['x-mailchimp'] ||
     headersLower['x-campaign-id'] ||
-    headersLower['x-mailgun-tag'] ||
-    headersLower['x-sendgrid'] ||
-    headersLower['x-ses-outgoing'] ||
     headersLower['x-hubspot'] ||
     headersLower['x-marketo']
   ) {
+    if (preserveAsCorrespondence || (!promoAdSignal.matches && !headersLower['x-campaign'])) {
+      return {
+        classification: 'CUSTOMER_INQUIRY',
+        category: 'client_inquiry',
+        reason: `${correspondenceSignal.reason || 'Message without promotional ad signal preserved'} (ESP headers present)`,
+        confidence: 0.85,
+        deterministic: true,
+        requiresReply: true,
+        intent: hasHumanSupportProblem ? 'customer_support' : (correspondenceSignal.intent || 'general_inquiry'),
+      };
+    }
     return {
       classification: 'PROMOTIONAL',
       category: 'spam_or_promotion',
@@ -657,10 +1091,36 @@ export function classifyDeterministically(
   }
 
   // 3. Sender Pattern Checks
-  const sender = (email.sender || '').toLowerCase().trim();
+  // Guard: If the email contains genuine correspondence/customer inquiry signals or human support indicators,
+  // it MUST NOT be classified as AUTOMATED/NEWSLETTER unless it is an explicit hard no-reply address.
+  if (preserveAsCorrespondence) {
+    return {
+      classification: 'CUSTOMER_INQUIRY',
+      category: 'client_inquiry',
+      reason: correspondenceSignal.reason
+        ? `${correspondenceSignal.reason}${hasHumanSupportProblem ? ' (human support request identified)' : ''}`
+        : `Customer support or account access request detected: "${subject || trimmedBody.substring(0, 50)}"`,
+      confidence: 0.95,
+      deterministic: true,
+      requiresReply: true,
+      intent: hasHumanSupportProblem ? 'customer_support' : (correspondenceSignal.intent || 'customer_support'),
+    };
+  }
+
   for (const pattern of AUTOMATED_SENDER_PATTERNS) {
     if (pattern.test(sender)) {
       if (sender.includes('newsletter') || sender.includes('digest')) {
+        if (promoAdSignal.matches) {
+          return {
+            classification: 'PROMOTIONAL',
+            category: 'spam_or_promotion',
+            reason: `Promotional advertisement sent via newsletter address (${sender}): ${promoAdSignal.reason}`,
+            confidence: 0.98,
+            deterministic: true,
+            requiresReply: false,
+            intent: 'spam_promo',
+          };
+        }
         return {
           classification: 'NEWSLETTER',
           category: 'spam_or_promotion',
@@ -671,7 +1131,7 @@ export function classifyDeterministically(
           intent: 'spam_promo',
         };
       }
-      if (sender.includes('marketing') || sender.includes('promotion') || sender.includes('campaign')) {
+      if (sender.includes('marketing') || sender.includes('promotion') || /^promo@/.test(sender) || sender.includes('campaign')) {
         return {
           classification: 'PROMOTIONAL',
           category: 'spam_or_promotion',
@@ -695,19 +1155,31 @@ export function classifyDeterministically(
   }
 
   // 4. Subject Pattern Checks
-  const subject = (email.subject || '').trim();
-  const trimmedBody = (email.text || '').trim();
-  for (const pattern of AUTOMATED_SUBJECT_PATTERNS) {
-    if (pattern.test(subject)) {
-      return {
-        classification: 'AUTOMATED',
-        category: 'automated',
-        reason: `Automated/transactional subject pattern matched: "${subject}"`,
-        confidence: 0.98,
-        deterministic: true,
-        requiresReply: false,
-        intent: 'automated',
-      };
+  if (hasHumanSupportProblem || correspondenceSignal.matches) {
+    return {
+      classification: 'CUSTOMER_INQUIRY',
+      category: 'client_inquiry',
+      reason: correspondenceSignal.reason
+        ? `${correspondenceSignal.reason}${hasHumanSupportProblem ? ' (human support request identified)' : ''}`
+        : `Customer support or account access request detected: "${subject || trimmedBody.substring(0, 50)}"`,
+      confidence: 0.95,
+      deterministic: true,
+      requiresReply: true,
+      intent: hasHumanSupportProblem ? 'customer_support' : (correspondenceSignal.intent || 'customer_support'),
+    };
+  } else {
+    for (const pattern of AUTOMATED_SUBJECT_PATTERNS) {
+      if (pattern.test(subject)) {
+        return {
+          classification: 'AUTOMATED',
+          category: 'automated',
+          reason: `Automated/transactional subject pattern matched: "${subject}"`,
+          confidence: 0.98,
+          deterministic: true,
+          requiresReply: false,
+          intent: 'automated',
+        };
+      }
     }
   }
 
@@ -725,6 +1197,19 @@ export function classifyDeterministically(
         intent: 'spam_promo',
       };
     }
+  }
+
+  // Catch promotional ad-blasts even if accompanied by unsubscribe footers or neutral subjects
+  if (promoAdSignal.matches && !INVESTMENT_SPAM_PATTERNS.some((p) => p.test(`${subject} ${trimmedBody}`))) {
+    return {
+      classification: 'PROMOTIONAL',
+      category: 'spam_or_promotion',
+      reason: promoAdSignal.reason || `Promotional advertisement pattern matched: "${subject}"`,
+      confidence: 0.98,
+      deterministic: true,
+      requiresReply: false,
+      intent: 'spam_promo',
+    };
   }
 
   for (const pattern of NEWSLETTER_SUBJECT_PATTERNS) {
@@ -757,20 +1242,21 @@ export function classifyDeterministically(
     }
   }
 
-  // 6. Marketing / Unsubscribe Footer Text Checks
+  // 6. Marketing / Unsubscribe Footer Text Checks (only if no genuine business correspondence or ad-blast already matched)
   const bodyText = (email.text || '').toLowerCase();
   if (
-    bodyText.includes('you are receiving this email because you subscribed') ||
-    bodyText.includes('click here to unsubscribe') ||
-    bodyText.includes('unsubscribe from our newsletter') ||
-    bodyText.includes('manage your email preferences') ||
-    bodyText.includes('to opt out of future emails') ||
-    bodyText.includes('view this email in your browser')
+    !correspondenceSignal.matches &&
+    (bodyText.includes('you are receiving this email because you subscribed') ||
+      bodyText.includes('click here to unsubscribe') ||
+      bodyText.includes('unsubscribe from our newsletter') ||
+      bodyText.includes('manage your email preferences') ||
+      bodyText.includes('to opt out of future emails') ||
+      bodyText.includes('view this email in your browser'))
   ) {
     return {
       classification: 'NEWSLETTER',
       category: 'spam_or_promotion',
-      reason: 'Unsubscribe / marketing footer text detected in body',
+      reason: 'Unsubscribe / newsletter footer text detected in body',
       confidence: 0.95,
       deterministic: true,
       requiresReply: false,
@@ -1279,15 +1765,15 @@ Return structured JSON with EXACTLY this schema:
 
 RULES:
 - Legitimate inquiries (what services you provide, project requests across any industry, partnerships, investments, strategic funding, pricing questions, meeting requests) MUST be classified as "CUSTOMER_INQUIRY".
-- Do NOT assume ${companyName} is limited to software development unless specified.
-- If someone is selling us their services (cold marketing, SEO services, recruitment, unsolicited pitches), classify as "PROMOTIONAL" or "IRRELEVANT".
-- If it is promotional spam promising guaranteed investment returns, classify as "SPAM".
-- If it is an automated receipt, verification OTP, or server alert, classify as "AUTOMATED".
-- If it is a vague greeting without any inquiry content, classify as "IRRELEVANT" with low confidence.
+- A customer asking for a service ${companyName} does NOT offer is STILL a legitimate "CUSTOMER_INQUIRY" (intent: "service_inquiry"). NEVER classify a genuine customer inquiry as SPAM or IRRELEVANT simply because the requested service does not match company offerings.
+- If it is an advertisement, cold marketing pitch, SEO outreach, or promotional offer blast, classify as "PROMOTIONAL".
+- If it is promotional spam or scam promising guaranteed returns, classify as "SPAM".
+- If it is an automated receipt, alert, unknown message, difficult-to-understand message, or non-promotional newsletter, NEVER classify it as PROMOTIONAL — classify as "AUTOMATED" or "CUSTOMER_INQUIRY".
 - Do NOT generate an email response text.
 
 EMAIL DETAILS:
 From: ${email.senderName || ''} <${email.sender}>
+To: ${email.recipient || ''}
 Subject: ${email.subject}
 Body:
 ${(email.text || '').substring(0, 1200)}${threadSummary}
@@ -1328,18 +1814,34 @@ ${(email.text || '').substring(0, 1200)}${threadSummary}
       'NEWSLETTER',
       'SPAM',
       'IRRELEVANT',
+      'NEEDS_REVIEW',
+      'UNCERTAIN',
     ];
 
     const rawClassification = String(parsed.classification || parsed.category || 'IRRELEVANT').toUpperCase();
-    const classification = validClassifications.includes(rawClassification as EmailClassificationType)
+    let classification = validClassifications.includes(rawClassification as EmailClassificationType)
       ? (rawClassification as EmailClassificationType)
       : 'IRRELEVANT';
 
     const confidence = typeof parsed.confidence === 'number' ? parsed.confidence : 0.7;
     // Higher confidence threshold for messages in the Spam folder
     const minConfidence = isSpamFolder ? 0.85 : 0.75;
-    const requiresReply = classification === 'CUSTOMER_INQUIRY' && confidence >= minConfidence;
-    const intent: EmailIntent = typeof parsed.intent === 'string' ? parsed.intent as EmailIntent : (classification === 'CUSTOMER_INQUIRY' ? 'general_inquiry' : 'spam_promo');
+
+    // If classification is ambiguous or confidence is low, classify as NEEDS_REVIEW
+    if (confidence < 0.65 || classification === 'UNCERTAIN') {
+      classification = 'NEEDS_REVIEW';
+    }
+
+    // Never silently discard a potential customer inquiry due to borderline confidence; send for human review instead
+    if (classification === 'CUSTOMER_INQUIRY' && confidence < minConfidence) {
+      classification = 'NEEDS_REVIEW';
+    }
+
+    const isCustomerInquiry = classification === 'CUSTOMER_INQUIRY';
+    const requiresReply = isCustomerInquiry;
+    const intent: EmailIntent = typeof parsed.intent === 'string'
+      ? parsed.intent as EmailIntent
+      : (isCustomerInquiry ? 'general_inquiry' : 'spam_promo');
 
     return {
       classification,
@@ -1376,9 +1878,9 @@ ${(email.text || '').substring(0, 1200)}${threadSummary}
       };
     }
     return {
-      classification: 'UNCERTAIN',
+      classification: 'NEEDS_REVIEW',
       category: 'irrelevant',
-      reason: `AI classification error fallback: ${(err as Error).message}`,
+      reason: `AI classification uncertain - held for review: ${(err as Error).message}`,
       confidence: 0.5,
       deterministic: false,
       requiresReply: false,
@@ -1428,12 +1930,67 @@ export async function classifyInboundEmail(
   const labelIds = Array.isArray(rawLabels) ? rawLabels.map(String) : [];
   const isSpamFolder = labelIds.some((l) => l.toUpperCase() === 'SPAM');
 
-  // 1. Run deterministic checks first
-  const deterministicResult = classifyDeterministically(email, options?.threadContext);
-  if (deterministicResult) {
-    return deterministicResult;
+  const subjectText = (email.subject || '').trim();
+  const bodyText = (email.text || '').trim();
+  const correspondenceSignal = hasLegitimateBusinessCorrespondenceSignal(subjectText, bodyText);
+  const hasHumanSupportProblem = HUMAN_SUPPORT_OR_PROBLEM_INDICATORS.test(`${subjectText} ${bodyText}`);
+  const senderLower = (email.sender || '').toLowerCase().trim();
+  const isHardNoReply = /^(noreply|no-reply|donotreply|do-not-reply|mailer-daemon|postmaster)@/i.test(senderLower);
+
+  // Advertisement-only skip policy: skip ONLY genuine advertisements and promotional blasts.
+  // Never automatically skip every NEWSLETTER/SPAM, and always preserve legitimate business correspondence.
+  const result = classifyDeterministically(email, options?.threadContext, options?.companyContext)
+    || await classifyWithAi(email, options?.threadContext, options?.companyContext, isSpamFolder);
+
+  if ((correspondenceSignal.matches || hasHumanSupportProblem) && !isHardNoReply) {
+    return {
+      ...result,
+      classification: 'CUSTOMER_INQUIRY',
+      category: 'client_inquiry',
+      confidence: Math.max(result.confidence, 0.80),
+      requiresReply: true,
+      intent: result.intent && !['spam_promo', 'automated', 'courtesy', 'unknown'].includes(result.intent)
+        ? result.intent
+        : (hasHumanSupportProblem ? 'customer_support' : (correspondenceSignal.intent || 'general_inquiry')),
+      reason: result.classification === 'CUSTOMER_INQUIRY'
+        ? result.reason
+        : `Legitimate business correspondence preserved (original classification: ${result.classification}). ${correspondenceSignal.reason || result.reason}`,
+    };
   }
 
-  // 2. Ambiguous / uncertain email -> use lightweight AI classifier with isSpamFolder flag
-  return await classifyWithAi(email, options?.threadContext, options?.companyContext, isSpamFolder);
+  const promoAdSignal = hasPromotionalAdvertisementSignal(email);
+  const isInvestmentScam = INVESTMENT_SPAM_PATTERNS.some((p) => p.test(`${subjectText} ${bodyText}`));
+  const isExplicitAiAdReason =
+    !result.deterministic &&
+    /\b(advertis|promotional\s+blast|marketing\s+blast|unsolicited\s+(?:sales|offer|pitch)|cold\s+pitch|discount\s+offer|promo\s+blast|scam|phishing|lottery|gambling)\b/i.test(
+      result.reason || ''
+    );
+
+  if (
+    result.classification === 'PROMOTIONAL' ||
+    promoAdSignal.matches ||
+    isInvestmentScam ||
+    ((result.classification === 'NEWSLETTER' || result.classification === 'SPAM') && isExplicitAiAdReason)
+  ) {
+    return {
+      ...result,
+      classification: result.classification === 'SPAM' ? 'SPAM' : 'PROMOTIONAL',
+      category: 'spam_or_promotion',
+      requiresReply: false,
+      intent: 'spam_promo',
+      reason: promoAdSignal.reason || result.reason,
+    };
+  }
+
+  return {
+    ...result,
+    classification: 'CUSTOMER_INQUIRY',
+    category: 'client_inquiry',
+    confidence: Math.max(result.confidence, 0.70),
+    requiresReply: true,
+    intent: result.intent && !['spam_promo', 'automated', 'courtesy', 'unknown'].includes(result.intent)
+      ? result.intent
+      : 'general_inquiry',
+    reason: `Routed for a reply draft under advertisement-only filtering. Original classification: ${result.classification}. ${result.reason}`,
+  };
 }

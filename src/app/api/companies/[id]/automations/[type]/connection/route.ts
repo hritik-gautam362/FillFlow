@@ -11,6 +11,7 @@ import { requireCompanyAuth } from '@/lib/auth/session';
 import { disconnectGoogleIntegration } from '@/lib/services/email/googleDisconnectService';
 import { successResponse, errorResponse, handleApiError } from '@/lib/api-response';
 import { AutomationType } from '@prisma/client';
+import { prisma } from '@/lib/prisma';
 
 export const dynamic = 'force-dynamic';
 
@@ -47,18 +48,42 @@ export async function GET(request: NextRequest, context: RouteContext) {
 
     const automationType = normalizedType as AutomationType;
     const accessEnabled = await isAutomationEnabled(companyId, automationType);
-    const connection = await getAutomationConnection(companyId, automationType);
+    let connection = await getAutomationConnection(companyId, automationType);
+
+    // Auto-heal provider identifier if connected via Google but provider column was omitted
+    const connMeta = (connection.metadata as Record<string, unknown>) || {};
+    let resolvedProvider = connection.provider || null;
+    if (
+      connection.status === ConnectionStatus.connected &&
+      !resolvedProvider &&
+      (connMeta.googleEmail || connMeta.encryptedAccessToken)
+    ) {
+      resolvedProvider = 'google';
+      try {
+        connection = await prisma.automationConnection.update({
+          where: { id: connection.id },
+          data: { provider: 'google' },
+        });
+      } catch {
+        // Non-blocking auto-repair
+      }
+    }
 
     // Sanitize metadata to never expose external client secrets or tokens
     const { getGooglePubSubWebhookUrl, getGmailPubSubTopic } = await import('@/lib/services/email/gmailWatchService');
+    const readiness =
+      automationType === AutomationType.email
+        ? await (await import('@/lib/services/companyProfileCompletionService')).evaluateCompanyAutomationReadiness(companyId)
+        : undefined;
 
     const sanitizedConnection = {
       ...connection,
-      provider: connection.provider || null,
+      provider: resolvedProvider,
       domain: automationType === AutomationType.email ? process.env.MAILGUN_DOMAIN || 'mg.fillflow.io' : undefined,
       googlePubSubWebhookUrl: automationType === AutomationType.email ? getGooglePubSubWebhookUrl() : undefined,
       googlePubSubTopic: automationType === AutomationType.email ? getGmailPubSubTopic() : undefined,
       accessEnabled,
+      ...(readiness ? { readiness } : {}),
       metadata: connection.metadata
         ? Object.fromEntries(
             Object.entries(connection.metadata as Record<string, unknown>).filter(
@@ -69,7 +94,9 @@ export async function GET(request: NextRequest, context: RouteContext) {
     };
 
     const response = successResponse(sanitizedConnection, 200);
-    response.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    response.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0');
+    response.headers.set('Pragma', 'no-cache');
+    response.headers.set('Expires', '0');
     return response;
   } catch (error) {
     return handleApiError(error);

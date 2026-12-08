@@ -33,6 +33,22 @@ export async function getAutomationConnection(
   });
 
   if (existing) {
+    if (
+      existing.status === ConnectionStatus.connected &&
+      !existing.provider &&
+      existing.metadata &&
+      typeof existing.metadata === 'object' &&
+      (('googleEmail' in existing.metadata) || ('encryptedAccessToken' in existing.metadata))
+    ) {
+      try {
+        return await prisma.automationConnection.update({
+          where: { id: existing.id },
+          data: { provider: 'google' },
+        });
+      } catch {
+        return existing;
+      }
+    }
     return existing;
   }
 
@@ -70,6 +86,49 @@ export async function updateAutomationConnection(
   const isConnected = data.status === ConnectionStatus.connected;
   const isDisconnected = data.status === ConnectionStatus.disconnected;
 
+  // Retrieve existing connection to preserve immutable initial connectedAt timestamp
+  const existingConn = await prisma.automationConnection.findUnique({
+    where: {
+      companyId_automationType: {
+        companyId,
+        automationType,
+      },
+    },
+    select: { connectedAt: true, metadata: true },
+  });
+
+  const existingMeta = (existingConn?.metadata as Record<string, unknown>) || {};
+  const preservedConnectedAt =
+    existingConn?.connectedAt ??
+    (existingMeta.gmailConnectedAt ? new Date(existingMeta.gmailConnectedAt as string) : null) ??
+    (existingMeta.connectedAt ? new Date(existingMeta.connectedAt as string) : null);
+
+  const finalConnectedAt = isConnected
+    ? (preservedConnectedAt ?? new Date())
+    : (data.status === ConnectionStatus.not_connected ? null : preservedConnectedAt);
+
+  // If metadata is provided, ensure gmailConnectedAt, connectedAt, and history baseline are preserved
+  let mergedMetadata = data.metadata;
+  if (mergedMetadata && typeof mergedMetadata === 'object' && !Array.isArray(mergedMetadata)) {
+    const metaObj = { ...(mergedMetadata as Record<string, unknown>) };
+    if (finalConnectedAt) {
+      if (!metaObj.gmailConnectedAt && automationType === AutomationType.email) {
+        metaObj.gmailConnectedAt = finalConnectedAt.toISOString();
+      }
+      if (!metaObj.connectedAt) {
+        metaObj.connectedAt = finalConnectedAt.toISOString();
+      }
+    }
+    const preservedInitialHistoryId =
+      (existingMeta.initialHistoryId as string) ||
+      (existingMeta.historyBaseline as string);
+    if (preservedInitialHistoryId && !metaObj.initialHistoryId && automationType === AutomationType.email) {
+      metaObj.initialHistoryId = preservedInitialHistoryId;
+      metaObj.historyBaseline = preservedInitialHistoryId;
+    }
+    mergedMetadata = metaObj as Prisma.InputJsonValue;
+  }
+
   return prisma.automationConnection.upsert({
     where: {
       companyId_automationType: {
@@ -82,8 +141,8 @@ export async function updateAutomationConnection(
       ...(data.provider !== undefined && { provider: data.provider }),
       ...(data.externalId !== undefined && { externalId: data.externalId }),
       ...(data.displayName !== undefined && { displayName: data.displayName }),
-      ...(data.metadata !== undefined && { metadata: data.metadata }),
-      ...(isConnected && { connectedAt: new Date(), disconnectedAt: null }),
+      ...(mergedMetadata !== undefined && { metadata: mergedMetadata }),
+      ...(isConnected && { connectedAt: finalConnectedAt, disconnectedAt: null }),
       ...(isDisconnected && { disconnectedAt: new Date() }),
     },
     create: {
@@ -93,11 +152,139 @@ export async function updateAutomationConnection(
       provider: data.provider ?? null,
       externalId: data.externalId ?? null,
       displayName: data.displayName ?? null,
-      metadata: data.metadata ?? undefined,
-      connectedAt: isConnected ? new Date() : null,
+      metadata: mergedMetadata ?? undefined,
+      connectedAt: isConnected ? (finalConnectedAt ?? new Date()) : null,
       disconnectedAt: isDisconnected ? new Date() : null,
     },
   });
+}
+
+/**
+ * Resolves the immutable Gmail connection cutoff timestamp for a company.
+ * 
+ * Strict Production Rules:
+ * 1. Evaluates authoritative connection.connectedAt.
+ * 2. Evaluates connection.metadata.gmailConnectedAt or connection.metadata.connectedAt.
+ * 3. Never uses company.createdAt as an automatic substitute.
+ * 4. If the original connection date is unrecorded or unknown, returns null (fail closed)
+ *    so callers pause processing until safely resolved.
+ */
+export async function getCompanyGmailCutoffDate(companyId: string): Promise<Date | null> {
+  const connection = await prisma.automationConnection.findUnique({
+    where: {
+      companyId_automationType: {
+        companyId,
+        automationType: AutomationType.email,
+      },
+    },
+    select: { id: true, connectedAt: true, metadata: true },
+  });
+
+  if (!connection) {
+    return null;
+  }
+
+  if (connection.connectedAt instanceof Date && !isNaN(connection.connectedAt.getTime())) {
+    return connection.connectedAt;
+  }
+
+  const meta = (connection.metadata as Record<string, unknown>) || {};
+  if (meta.gmailConnectedAt && typeof meta.gmailConnectedAt === 'string') {
+    const parsed = new Date(meta.gmailConnectedAt);
+    if (!isNaN(parsed.getTime())) return parsed;
+  }
+  if (meta.connectedAt && typeof meta.connectedAt === 'string') {
+    const parsed = new Date(meta.connectedAt);
+    if (!isNaN(parsed.getTime())) return parsed;
+  }
+
+  // Original connection date is unrecorded or unknown: FAIL CLOSED.
+  // Never substitute company.createdAt or current date.
+  return null;
+}
+
+/**
+ * Resolves the immutable Gmail synchronization baseline for a company.
+ * Returns cutoffDate, the current active historyId cursor, and the original initialHistoryId baseline.
+ */
+export async function getCompanyGmailSyncBaseline(companyId: string): Promise<{
+  cutoffDate: Date | null;
+  historyId: string | null;
+  initialHistoryId: string | null;
+}> {
+  const connection = await prisma.automationConnection.findUnique({
+    where: {
+      companyId_automationType: {
+        companyId,
+        automationType: AutomationType.email,
+      },
+    },
+    select: { id: true, connectedAt: true, metadata: true },
+  });
+
+  if (!connection) {
+    return { cutoffDate: null, historyId: null, initialHistoryId: null };
+  }
+
+  const cutoffDate = await getCompanyGmailCutoffDate(companyId);
+  const meta = (connection.metadata as Record<string, unknown>) || {};
+  const historyId = (meta.lastHistoryId as string) || (meta.historyId as string) || null;
+  const initialHistoryId =
+    (meta.initialHistoryId as string) ||
+    (meta.historyBaseline as string) ||
+    historyId;
+
+  return { cutoffDate, historyId, initialHistoryId };
+}
+
+/**
+ * Safely advances the active Gmail history cursor for a company.
+ * Only advances if newHistoryId is numerically greater than or equal to current cursor.
+ * Never resets or overwrites the immutable initialHistoryId or gmailConnectedAt baseline.
+ */
+export async function updateCompanyGmailHistoryCursor(
+  companyId: string,
+  newHistoryId: string
+): Promise<void> {
+  if (!newHistoryId) return;
+
+  const connection = await prisma.automationConnection.findUnique({
+    where: {
+      companyId_automationType: {
+        companyId,
+        automationType: AutomationType.email,
+      },
+    },
+    select: { id: true, metadata: true },
+  });
+
+  if (!connection) return;
+
+  const meta = (connection.metadata as Record<string, unknown>) || {};
+  const currentHistoryId = (meta.lastHistoryId as string) || (meta.historyId as string);
+
+  let shouldAdvance = true;
+  if (currentHistoryId) {
+    try {
+      shouldAdvance = BigInt(newHistoryId) >= BigInt(currentHistoryId);
+    } catch {
+      shouldAdvance = newHistoryId >= currentHistoryId;
+    }
+  }
+
+  if (shouldAdvance) {
+    await prisma.automationConnection.update({
+      where: { id: connection.id },
+      data: {
+        metadata: {
+          ...meta,
+          historyId: newHistoryId,
+          lastHistoryId: newHistoryId,
+          lastHistorySyncedAt: new Date().toISOString(),
+        } as unknown as Prisma.InputJsonValue,
+      },
+    });
+  }
 }
 
 /**

@@ -452,7 +452,7 @@ export function evaluatePermissionAndRisk(
 
   const hasDeliveryDeadline =
     isFirmDeliveryGuarantee ||
-    /\b(?:complete\s+(?:the\s+project\s+)?within\s+\d+|timeline\s+(?:is|of)?\s*\d+|within\s+\d+\s*(?:–|-|\s*to\s*)?\s*\d*\s*(?:weeks?|months?|days?))\b/i.test(lower) ||
+    /\b(?:complete\s+(?:the\s+project\s+)?within\s+(?:\d+|a|an|one|two|three|four|six|eight|twelve)|timeline\s+(?:is|of)?\s*(?:\d+|a|an|one|two|three|four|six|eight|twelve)|within\s+(?:\d+|a|an|one|two|three|four|six|eight|twelve)\s*(?:–|-|\s*to\s*)?\s*\d*\s*(?:weeks?|months?|days?))\b/i.test(lower) ||
     Boolean(structuredContext?.facts?.timeline && isValidTimelineValue(structuredContext.facts.timeline));
 
   if (isFirmDeliveryGuarantee) {
@@ -693,11 +693,25 @@ export function evaluatePermissionAndRisk(
       reasons.push('Emergency outbound pause is active: all customer responses require human approval.');
       suggestedAction = 'CREATE_APPROVAL_REQUEST_AND_SEND_HOLDING_RESPONSE';
     }
-  } else if (config.autonomyMode === 'NO_AUTONOMOUS_ACCESS') {
+  } else if (config.autonomyMode === 'NO_AUTONOMOUS_ACCESS' || config.autonomyMode === 'APPROVAL_MODE') {
     if (decision === 'SAFE_AUTO_REPLY') {
       decision = 'NEEDS_APPROVAL';
       requiresCompanyApproval = true;
-      reasons.push('Company is in Human Approval Only mode: outbound responses require manual approval.');
+      reasons.push('Company is in Approval Mode: outbound responses require manual approval.');
+      suggestedAction = 'CREATE_APPROVAL_REQUEST_AND_SEND_HOLDING_RESPONSE';
+    }
+  } else if (config.autonomyMode === 'RESTRICTED_MODE') {
+    // Restricted Mode: AI may only perform explicitly permitted operations.
+    // Disallowed actions must be blocked at execution time.
+    if (decision === 'SAFE_AUTO_REPLY') {
+      decision = 'NEEDS_APPROVAL';
+      requiresCompanyApproval = true;
+      reasons.push('Restricted Mode active: AI is restricted to explicitly permitted operations. Outbound responses require human authorization.');
+      suggestedAction = 'CREATE_APPROVAL_REQUEST_AND_SEND_HOLDING_RESPONSE';
+    } else if (decision !== 'INFORMATION_ONLY') {
+      decision = 'BLOCKED';
+      requiresCompanyApproval = true;
+      reasons.push('Restricted Mode active: Disallowed action or unpermitted inquiry blocked at execution boundary.');
       suggestedAction = 'CREATE_APPROVAL_REQUEST_AND_SEND_HOLDING_RESPONSE';
     }
   }

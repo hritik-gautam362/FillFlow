@@ -1,7 +1,7 @@
 import { NextRequest } from 'next/server';
 import { getCompanyById } from '@/lib/services/companyService';
 import { approveAndSendItem } from '@/lib/services/aiApprovalService';
-import { requireCompanyAuth, getSessionContext } from '@/lib/auth/session';
+import { requireCompanyAuth } from '@/lib/auth/session';
 import { successResponse, errorResponse, handleApiError } from '@/lib/api-response';
 import { isNonEmptyString } from '@/lib/validators';
 
@@ -17,10 +17,11 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
       return errorResponse('Company ID and Item ID parameters are required.', 400);
     }
 
-    await requireCompanyAuth(companyId, request);
-
-    const session = await getSessionContext(request);
-    const userEmail = session?.user?.email || 'company_admin';
+    const authContext = await requireCompanyAuth(companyId, request);
+    const userEmail = authContext.user.email?.trim();
+    if (!userEmail) {
+      return errorResponse('Authenticated operator email is required for approval dispatch.', 401);
+    }
 
     const company = await getCompanyById(companyId);
     if (!company) {
@@ -28,9 +29,11 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
     }
 
     let finalDraft: string | undefined;
+    let operationKey: string | undefined;
     try {
       const body = await request.json();
       finalDraft = body.finalDraft;
+      operationKey = body.operationKey || body.idempotencyKey;
     } catch {
       // Empty body is acceptable; will send currentDraft
     }
@@ -38,6 +41,7 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
     const result = await approveAndSendItem(companyId, itemId, {
       finalDraft,
       userEmail,
+      operationKey,
     });
 
     if (!result.success) {

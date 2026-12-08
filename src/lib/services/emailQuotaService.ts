@@ -12,6 +12,7 @@ export interface CompanyEmailQuotaInfo {
   monthlyLimit: number;
   usedCredits: number;
   reservedCredits: number;
+  priorPeriodReservedCredits?: number;
   remainingCredits: number;
   usagePercentage: number;
   automationStatus: EmailAutomationStatus;
@@ -31,6 +32,7 @@ export interface QuotaReservationResult {
   remainingCredits: number;
   usedCredits: number;
   monthlyLimit: number;
+  quotaPeriodStart?: Date;
 }
 
 /**
@@ -85,10 +87,12 @@ export async function recordQuotaAuditLog(
     | 'ADMIN_DISABLED'
     | 'CREDIT_CONSUMED'
     | 'CREDIT_RELEASED',
-  details?: Record<string, unknown>
+  details?: Record<string, unknown>,
+  client?: Prisma.TransactionClient
 ): Promise<void> {
   try {
-    await prisma.automationQuotaAuditLog.create({
+    const db = client || prisma;
+    await db.automationQuotaAuditLog.create({
       data: {
         companyId,
         automationType: AutomationType.email,
@@ -105,6 +109,14 @@ export async function recordQuotaAuditLog(
  * Ensures that an AutomationAccess record exists for the company with proper defaults.
  */
 export async function ensureEmailAutomationAccess(companyId: string) {
+  const company = await prisma.company.findUnique({
+    where: { id: companyId },
+    select: { id: true },
+  });
+  if (!company) {
+    return null;
+  }
+
   const now = new Date();
   const nextReset = computeNextResetDate(now);
 
@@ -123,6 +135,7 @@ export async function ensureEmailAutomationAccess(companyId: string) {
       monthlyLimit: 100,
       usedCredits: 0,
       reservedCredits: 0,
+      priorPeriodReservedCredits: 0,
       quotaLocked: false,
       adminDisabled: false,
       quotaPeriodStart: now,
@@ -133,6 +146,7 @@ export async function ensureEmailAutomationAccess(companyId: string) {
 
 /**
  * Checks whether the current quota period has expired and triggers an idempotent monthly reset.
+ * Period-aware: Preserves in-flight reservations by moving them to priorPeriodReservedCredits.
  */
 export async function checkAndResetMonthlyQuotaIfNeeded(companyId: string): Promise<boolean> {
   const now = new Date();
@@ -161,10 +175,12 @@ export async function checkAndResetMonthlyQuotaIfNeeded(companyId: string): Prom
     return false; // Not yet time to reset
   }
 
-  // Idempotent reset via atomic condition: nextResetAt <= NOW() or nextResetAt IS NULL
+  // Idempotent period-aware reset via atomic condition: nextResetAt <= NOW() or nextResetAt IS NULL
+  // Shifts active reservedCredits to priorPeriodReservedCredits to prevent losing in-flight send reservations
   const updated = await prisma.$executeRaw`
     UPDATE "AutomationAccess"
-    SET "usedCredits" = 0,
+    SET "priorPeriodReservedCredits" = "priorPeriodReservedCredits" + "reservedCredits",
+        "usedCredits" = 0,
         "reservedCredits" = 0,
         "quotaLocked" = false,
         "lastResetAt" = ${now},
@@ -179,6 +195,7 @@ export async function checkAndResetMonthlyQuotaIfNeeded(companyId: string): Prom
   if (updated > 0) {
     await recordQuotaAuditLog(companyId, 'MONTHLY_RESET', {
       previousUsedCredits: access.usedCredits,
+      transferredPriorReservedCredits: access.reservedCredits,
       resetAt: now.toISOString(),
       wasQuotaLocked: access.quotaLocked,
       adminDisabled: access.adminDisabled,
@@ -236,16 +253,16 @@ export async function getEmailQuota(companyId: string): Promise<CompanyEmailQuot
     (connMeta.googleEmail as string) ||
     null;
 
-  const monthlyLimit = Math.max(0, access.monthlyLimit ?? 100);
-  const usedCredits = Math.max(0, access.usedCredits ?? 0);
-  const reservedCredits = Math.max(0, access.reservedCredits ?? 0);
+  const monthlyLimit = Math.max(0, access?.monthlyLimit ?? 100);
+  const usedCredits = Math.max(0, access?.usedCredits ?? 0);
+  const reservedCredits = Math.max(0, access?.reservedCredits ?? 0);
   const effectiveUsed = usedCredits + reservedCredits;
   const remainingCredits = Math.max(0, monthlyLimit - effectiveUsed);
   const usagePercentage = monthlyLimit > 0 ? Math.min(100, Math.round((usedCredits / monthlyLimit) * 100)) : 100;
 
   // Self-heal: If quotaLocked is true in database but credits remain and workspace is not admin-disabled, unlock it
-  let quotaLocked = access.quotaLocked;
-  if (quotaLocked && remainingCredits > 0 && !access.adminDisabled) {
+  let quotaLocked = access?.quotaLocked ?? false;
+  if (access && quotaLocked && remainingCredits > 0 && !access.adminDisabled) {
     quotaLocked = false;
     await prisma.automationAccess
       .update({
@@ -257,26 +274,27 @@ export async function getEmailQuota(companyId: string): Promise<CompanyEmailQuot
 
   const automationStatus = determineEmailAutomationStatus({
     isGmailConnected,
-    adminDisabled: access.adminDisabled,
+    adminDisabled: access?.adminDisabled ?? false,
     quotaLocked: quotaLocked && remainingCredits <= 0,
     remainingCredits,
   });
 
-  const nextResetAt = access.nextResetAt || computeNextResetDate(access.quotaPeriodStart || new Date());
+  const nextResetAt = access?.nextResetAt || computeNextResetDate(access?.quotaPeriodStart || new Date());
 
   return {
     companyId,
     monthlyLimit,
     usedCredits,
     reservedCredits,
+    priorPeriodReservedCredits: access?.priorPeriodReservedCredits || 0,
     remainingCredits,
     usagePercentage,
     automationStatus,
-    adminDisabled: access.adminDisabled,
+    adminDisabled: access?.adminDisabled ?? false,
     quotaLocked,
-    quotaPeriodStart: access.quotaPeriodStart || new Date(),
+    quotaPeriodStart: access?.quotaPeriodStart || new Date(),
     nextResetAt,
-    lastResetAt: access.lastResetAt,
+    lastResetAt: access?.lastResetAt ?? null,
     isGmailConnected,
     connectedEmail,
   };
@@ -319,37 +337,364 @@ export async function reserveEmailQuota(
     };
   }
 
-  // Atomic reservation update:
-  // Only succeeds if NOT adminDisabled and available credits > 0.
-  // Dynamically sets quotaLocked = true if this reservation consumes the last credit,
-  // or clears quotaLocked = false if credits remain.
-  const rows = await prisma.$queryRaw<
-    Array<{
-      id: string;
-      monthlyLimit: number;
-      usedCredits: number;
-      reservedCredits: number;
-      quotaLocked: boolean;
-      adminDisabled: boolean;
-    }>
-  >`
-    UPDATE "AutomationAccess"
-    SET "reservedCredits" = "reservedCredits" + 1,
-        "quotaLocked" = CASE
-          WHEN ("monthlyLimit" - "usedCredits" - ("reservedCredits" + 1)) <= 0 THEN true
-          ELSE false
-        END,
-        "updatedAt" = NOW()
-    WHERE "companyId" = ${companyId}
-      AND "automationType" = 'email'::"AutomationType"
-      AND "adminDisabled" = false
-      AND ("monthlyLimit" - "usedCredits" - "reservedCredits") > 0
-    RETURNING "id", "monthlyLimit", "usedCredits", "reservedCredits", "quotaLocked", "adminDisabled"
-  `;
+  return await prisma.$transaction(async (tx) => {
+    // 1. Check or insert reservation at database level to prevent concurrent double-reservations
+    const currentAccess = await tx.automationAccess.findUnique({
+      where: { companyId_automationType: { companyId, automationType: AutomationType.email } },
+      select: { quotaPeriodStart: true },
+    });
+    const periodStartVal = currentAccess?.quotaPeriodStart || new Date();
 
-  if (!rows || rows.length === 0) {
-    // Reservation failed. Determine whether it's admin disabled or quota exhausted
-    const current = await prisma.automationAccess.findUnique({
+    // Concept 8: Transactional Processing & Retry Safety.
+    // If a prior failed attempt released the reservation, clear the released marker so this retry can safely acquire a fresh reservation.
+    await tx.$executeRaw`
+      DELETE FROM "AutomationQuotaReservation"
+      WHERE "companyId" = ${companyId}
+        AND "messageId" = ${messageId}
+        AND "status" = 'RELEASED'
+    `;
+
+    const resId = `res_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+    const insertedRes = await tx.$executeRaw`
+      INSERT INTO "AutomationQuotaReservation" ("id", "companyId", "messageId", "status", "periodStart", "createdAt", "updatedAt")
+      VALUES (${resId}, ${companyId}, ${messageId}, 'RESERVED', ${periodStartVal}, NOW(), NOW())
+      ON CONFLICT ("companyId", "messageId") DO NOTHING
+    `;
+
+    if (insertedRes === 0) {
+      // Reservation already exists for this exact messageId (idempotent / duplicate event)
+      const existing = await tx.automationQuotaReservation.findUnique({
+        where: { companyId_messageId: { companyId, messageId } },
+      });
+      const access = await tx.automationAccess.findUnique({
+        where: { companyId_automationType: { companyId, automationType: AutomationType.email } },
+      });
+      const remaining = access ? Math.max(0, access.monthlyLimit - (access.usedCredits + access.reservedCredits)) : 0;
+      return {
+        success: existing?.status !== 'RELEASED',
+        status: (existing?.status === 'RELEASED' ? 'QUOTA_LOCKED' : 'ACTIVE') as EmailAutomationStatus,
+        remainingCredits: remaining,
+        usedCredits: access?.usedCredits ?? 0,
+        monthlyLimit: access?.monthlyLimit ?? 100,
+        quotaPeriodStart: existing?.periodStart || access?.quotaPeriodStart,
+      };
+    }
+
+    // 2. Atomic reservation update on AutomationAccess:
+    const rows = await tx.$queryRaw<
+      Array<{
+        id: string;
+        monthlyLimit: number;
+        usedCredits: number;
+        reservedCredits: number;
+        quotaPeriodStart: Date;
+        quotaLocked: boolean;
+        adminDisabled: boolean;
+      }>
+    >`
+      UPDATE "AutomationAccess"
+      SET "reservedCredits" = "reservedCredits" + 1,
+          "quotaLocked" = CASE
+            WHEN ("monthlyLimit" - "usedCredits" - ("reservedCredits" + 1)) <= 0 THEN true
+            ELSE false
+          END,
+          "updatedAt" = NOW()
+      WHERE "companyId" = ${companyId}
+        AND "automationType" = 'email'::"AutomationType"
+        AND "adminDisabled" = false
+        AND ("monthlyLimit" - "usedCredits" - "reservedCredits") > 0
+      RETURNING "id", "monthlyLimit", "usedCredits", "reservedCredits", "quotaPeriodStart", "quotaLocked", "adminDisabled"
+    `;
+
+    if (!rows || rows.length === 0) {
+      // Reservation failed due to quota limit or adminDisabled. Clean up reservation record.
+      await tx.$executeRaw`
+        DELETE FROM "AutomationQuotaReservation"
+        WHERE "companyId" = ${companyId} AND "messageId" = ${messageId}
+      `;
+
+      const current = await tx.automationAccess.findUnique({
+        where: {
+          companyId_automationType: {
+            companyId,
+            automationType: AutomationType.email,
+          },
+        },
+      });
+
+      if (current?.adminDisabled) {
+        return {
+          success: false,
+          status: 'ADMIN_DISABLED',
+          reason: 'Email automation has been disabled by platform administrator.',
+          remainingCredits: 0,
+          usedCredits: current.usedCredits,
+          monthlyLimit: current.monthlyLimit,
+          quotaPeriodStart: current.quotaPeriodStart,
+        };
+      }
+
+      const remaining = current ? Math.max(0, current.monthlyLimit - (current.usedCredits + current.reservedCredits)) : 0;
+
+      if (current && remaining <= 0 && !current.quotaLocked) {
+        await tx.automationAccess.update({
+          where: { id: current.id },
+          data: { quotaLocked: true },
+        });
+        await recordQuotaAuditLog(companyId, 'QUOTA_LOCKED', {
+          reason: 'RESERVATION_EXHAUSTED',
+          monthlyLimit: current.monthlyLimit,
+          usedCredits: current.usedCredits,
+          reservedCredits: current.reservedCredits,
+          triggerMessageId: messageId,
+        }, tx);
+      }
+
+      return {
+        success: false,
+        status: 'QUOTA_LOCKED',
+        reason: remaining <= 0 ? 'Monthly AI email limit reached.' : 'Email reservation could not be acquired.',
+        remainingCredits: remaining,
+        usedCredits: current?.usedCredits ?? 0,
+        monthlyLimit: current?.monthlyLimit ?? 100,
+        quotaPeriodStart: current?.quotaPeriodStart,
+      };
+    }
+
+    const updatedRow = rows[0];
+    const remaining = Math.max(
+      0,
+      updatedRow.monthlyLimit - (updatedRow.usedCredits + updatedRow.reservedCredits)
+    );
+
+    if (remaining === 0 && updatedRow.quotaLocked) {
+      await recordQuotaAuditLog(companyId, 'QUOTA_LOCKED', {
+        reason: 'LIMIT_REACHED_BY_RESERVATION',
+        monthlyLimit: updatedRow.monthlyLimit,
+        usedCredits: updatedRow.usedCredits,
+        reservedCredits: updatedRow.reservedCredits,
+        triggerMessageId: messageId,
+      }, tx);
+    }
+
+    return {
+      success: true,
+      status: 'ACTIVE',
+      remainingCredits: remaining,
+      usedCredits: updatedRow.usedCredits,
+      monthlyLimit: updatedRow.monthlyLimit,
+      quotaPeriodStart: updatedRow.quotaPeriodStart,
+    };
+  }, { maxWait: 15000, timeout: 60000 });
+}
+
+/**
+ * Releases a previously reserved credit (on AI failure, send failure, or duplicate detection).
+ * Concurrency safe and never allows negative counters. Period-aware.
+ * Strictly enforced at database level via AutomationQuotaReservation state machine.
+ */
+export async function releaseEmailQuota(
+  companyId: string,
+  messageId: string,
+  reason: string,
+  reservedPeriodStart?: Date | string
+): Promise<void> {
+  try {
+    await ensureEmailAutomationAccess(companyId);
+
+    await prisma.$transaction(async (tx) => {
+      // 1. Database-level state transition: transition RESERVED -> RELEASED atomically
+      const resUpdate = await tx.$queryRaw<Array<{ id: string; periodStart: Date; status: string }>>`
+        UPDATE "AutomationQuotaReservation"
+        SET "status" = 'RELEASED',
+            "updatedAt" = NOW()
+        WHERE "companyId" = ${companyId}
+          AND "messageId" = ${messageId}
+          AND "status" = 'RESERVED'
+        RETURNING "id", "periodStart", "status"
+      `;
+
+      if (!resUpdate || resUpdate.length === 0) {
+        const existing = await tx.automationQuotaReservation.findUnique({
+          where: { companyId_messageId: { companyId, messageId } },
+        });
+
+        if (existing) {
+          // Already settled (either RELEASED or COMMITTED); idempotent exit without changing counters
+          return;
+        }
+
+        // If no prior reservation existed, insert as RELEASED to prevent future late commits
+        const resId = `res_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+        await tx.$executeRaw`
+          INSERT INTO "AutomationQuotaReservation" ("id", "companyId", "messageId", "status", "periodStart", "createdAt", "updatedAt")
+          VALUES (${resId}, ${companyId}, ${messageId}, 'RELEASED', NOW(), NOW(), NOW())
+          ON CONFLICT ("companyId", "messageId") DO NOTHING
+        `;
+      }
+
+      const reservedPeriod = reservedPeriodStart || resUpdate?.[0]?.periodStart;
+      const access = await tx.automationAccess.findUnique({
+        where: {
+          companyId_automationType: {
+            companyId,
+            automationType: AutomationType.email,
+          },
+        },
+      });
+
+      const isPriorPeriod = Boolean(
+        reservedPeriod &&
+        access?.quotaPeriodStart &&
+        new Date(reservedPeriod).getTime() < new Date(access.quotaPeriodStart).getTime()
+      );
+
+      if (isPriorPeriod) {
+        await tx.$queryRaw`
+          UPDATE "AutomationAccess"
+          SET "priorPeriodReservedCredits" = GREATEST("priorPeriodReservedCredits" - 1, 0),
+              "updatedAt" = NOW()
+          WHERE "companyId" = ${companyId}
+            AND "automationType" = 'email'::"AutomationType"
+        `;
+
+        await recordQuotaAuditLog(companyId, 'CREDIT_RELEASED', {
+          messageId,
+          reason,
+          period: 'PRIOR_PERIOD_RELEASE',
+          reservedPeriodStart: reservedPeriod,
+        }, tx);
+        return;
+      }
+
+      const rows = await tx.$queryRaw<
+        Array<{
+          id: string;
+          monthlyLimit: number;
+          usedCredits: number;
+          reservedCredits: number;
+          quotaLocked: boolean;
+          adminDisabled: boolean;
+        }>
+      >`
+        UPDATE "AutomationAccess"
+        SET "reservedCredits" = GREATEST("reservedCredits" - 1, 0),
+            "quotaLocked" = CASE
+              WHEN ("usedCredits" + GREATEST("reservedCredits" - 1, 0)) < "monthlyLimit" AND "adminDisabled" = false THEN false
+              ELSE "quotaLocked"
+            END,
+            "updatedAt" = NOW()
+        WHERE "companyId" = ${companyId}
+          AND "automationType" = 'email'::"AutomationType"
+        RETURNING "id", "monthlyLimit", "usedCredits", "reservedCredits", "quotaLocked", "adminDisabled"
+      `;
+
+      if (rows && rows.length > 0) {
+        const row = rows[0];
+        await recordQuotaAuditLog(companyId, 'CREDIT_RELEASED', {
+          messageId,
+          reason,
+          reservedCredits: row.reservedCredits,
+          usedCredits: row.usedCredits,
+          remainingCredits: Math.max(0, row.monthlyLimit - (row.usedCredits + row.reservedCredits)),
+        }, tx);
+      }
+    }, { maxWait: 15000, timeout: 60000 });
+  } catch (err) {
+    console.error(`[EmailQuotaService] Failed to release quota for company ${companyId}:`, err);
+  }
+}
+
+/**
+ * Commits a successfully sent email reply, converting 1 reserved credit into 1 used credit.
+ * Automatically engages QUOTA_LOCKED if limit is reached. Period-aware.
+ * Strictly enforced at database level via AutomationQuotaReservation state machine.
+ */
+export async function commitEmailQuota(
+  companyId: string,
+  messageId: string,
+  details?: Record<string, unknown>
+): Promise<{ usedCredits: number; remainingCredits: number; isLocked: boolean }> {
+  await ensureEmailAutomationAccess(companyId);
+
+  return await prisma.$transaction(async (tx) => {
+    // 1. Database-level state transition: transition RESERVED -> COMMITTED atomically
+    const resUpdate = await tx.$queryRaw<Array<{ id: string; periodStart: Date; status: string }>>`
+      UPDATE "AutomationQuotaReservation"
+      SET "status" = 'COMMITTED',
+          "updatedAt" = NOW()
+      WHERE "companyId" = ${companyId}
+        AND "messageId" = ${messageId}
+        AND "status" = 'RESERVED'
+      RETURNING "id", "periodStart", "status"
+    `;
+
+    // If 0 rows updated, check why
+    if (!resUpdate || resUpdate.length === 0) {
+      const existing = await tx.automationQuotaReservation.findUnique({
+        where: { companyId_messageId: { companyId, messageId } },
+      });
+
+      if (existing && existing.status === 'COMMITTED') {
+        // Idempotent: already committed by another concurrent worker
+        const cur = await tx.automationAccess.findUnique({
+          where: { companyId_automationType: { companyId, automationType: AutomationType.email } },
+        });
+        const curLimit = cur?.monthlyLimit ?? 100;
+        const curUsed = cur?.usedCredits ?? 0;
+        const curReserved = cur?.reservedCredits ?? 0;
+        const remaining = Math.max(0, curLimit - (curUsed + curReserved));
+        return {
+          usedCredits: curUsed,
+          remainingCredits: remaining,
+          isLocked: cur?.quotaLocked || remaining <= 0,
+        };
+      }
+
+      if (existing && existing.status === 'RELEASED') {
+        // Cannot commit an already released reservation
+        const cur = await tx.automationAccess.findUnique({
+          where: { companyId_automationType: { companyId, automationType: AutomationType.email } },
+        });
+        const curLimit = cur?.monthlyLimit ?? 100;
+        const curUsed = cur?.usedCredits ?? 0;
+        const curReserved = cur?.reservedCredits ?? 0;
+        const remaining = Math.max(0, curLimit - (curUsed + curReserved));
+        return {
+          usedCredits: curUsed,
+          remainingCredits: remaining,
+          isLocked: cur?.quotaLocked || remaining <= 0,
+        };
+      }
+
+      // If no reservation record existed (e.g. unreserved direct send), insert committed reservation atomically
+      const resId = `res_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+      const directInsert = await tx.$executeRaw`
+        INSERT INTO "AutomationQuotaReservation" ("id", "companyId", "messageId", "status", "periodStart", "createdAt", "updatedAt")
+        VALUES (${resId}, ${companyId}, ${messageId}, 'COMMITTED', NOW(), NOW(), NOW())
+        ON CONFLICT ("companyId", "messageId") DO NOTHING
+      `;
+
+      if (directInsert === 0) {
+        // Lost race to another concurrent worker inserting the reservation
+        const cur = await tx.automationAccess.findUnique({
+          where: { companyId_automationType: { companyId, automationType: AutomationType.email } },
+        });
+        const curLimit = cur?.monthlyLimit ?? 100;
+        const curUsed = cur?.usedCredits ?? 0;
+        const curReserved = cur?.reservedCredits ?? 0;
+        const remaining = Math.max(0, curLimit - (curUsed + curReserved));
+        return {
+          usedCredits: curUsed,
+          remainingCredits: remaining,
+          isLocked: cur?.quotaLocked || remaining <= 0,
+        };
+      }
+    }
+
+    // 2. Single winning transaction executes quota conversion on AutomationAccess
+    const reservedPeriod = (details?.reservedPeriodStart as Date | string) || resUpdate?.[0]?.periodStart;
+    const access = await tx.automationAccess.findUnique({
       where: {
         companyId_automationType: {
           companyId,
@@ -358,81 +703,52 @@ export async function reserveEmailQuota(
       },
     });
 
-    if (current?.adminDisabled) {
+    const isPriorPeriod = Boolean(
+      reservedPeriod &&
+      access?.quotaPeriodStart &&
+      new Date(reservedPeriod).getTime() < new Date(access.quotaPeriodStart).getTime()
+    );
+
+    if (isPriorPeriod) {
+      const rows = await tx.$queryRaw<
+        Array<{
+          id: string;
+          monthlyLimit: number;
+          usedCredits: number;
+          reservedCredits: number;
+          priorPeriodReservedCredits: number;
+          quotaLocked: boolean;
+          adminDisabled: boolean;
+        }>
+      >`
+        UPDATE "AutomationAccess"
+        SET "priorPeriodReservedCredits" = GREATEST("priorPeriodReservedCredits" - 1, 0),
+            "updatedAt" = NOW()
+        WHERE "companyId" = ${companyId}
+          AND "automationType" = 'email'::"AutomationType"
+        RETURNING "id", "monthlyLimit", "usedCredits", "reservedCredits", "priorPeriodReservedCredits", "quotaLocked", "adminDisabled"
+      `;
+
+      const row = rows?.[0] || access || { usedCredits: 0, monthlyLimit: 100, reservedCredits: 0, quotaLocked: false };
+      const remaining = Math.max(0, row.monthlyLimit - (row.usedCredits + row.reservedCredits));
+
+      await recordQuotaAuditLog(companyId, 'CREDIT_CONSUMED', {
+        messageId,
+        period: 'PRIOR_PERIOD_SETTLEMENT',
+        usedCredits: row.usedCredits,
+        monthlyLimit: row.monthlyLimit,
+        remainingCredits: remaining,
+        ...details,
+      }, tx);
+
       return {
-        success: false,
-        status: 'ADMIN_DISABLED',
-        reason: 'Email automation has been disabled by platform administrator.',
-        remainingCredits: 0,
-        usedCredits: current.usedCredits,
-        monthlyLimit: current.monthlyLimit,
+        usedCredits: row.usedCredits,
+        remainingCredits: remaining,
+        isLocked: row.quotaLocked || remaining <= 0,
       };
     }
 
-    const remaining = current ? Math.max(0, current.monthlyLimit - (current.usedCredits + current.reservedCredits)) : 0;
-
-    // Only mark quotaLocked = true if quota is actually exhausted
-    if (current && remaining <= 0 && !current.quotaLocked) {
-      await prisma.automationAccess.update({
-        where: { id: current.id },
-        data: { quotaLocked: true },
-      });
-      await recordQuotaAuditLog(companyId, 'QUOTA_LOCKED', {
-        reason: 'RESERVATION_EXHAUSTED',
-        monthlyLimit: current.monthlyLimit,
-        usedCredits: current.usedCredits,
-        reservedCredits: current.reservedCredits,
-        triggerMessageId: messageId,
-      });
-    }
-
-    return {
-      success: false,
-      status: 'QUOTA_LOCKED',
-      reason: remaining <= 0 ? 'Monthly AI email limit reached.' : 'Email reservation could not be acquired.',
-      remainingCredits: remaining,
-      usedCredits: current?.usedCredits ?? 0,
-      monthlyLimit: current?.monthlyLimit ?? 100,
-    };
-  }
-
-  const updatedRow = rows[0];
-  const remaining = Math.max(
-    0,
-    updatedRow.monthlyLimit - (updatedRow.usedCredits + updatedRow.reservedCredits)
-  );
-
-  // If this reservation consumed the very last credit, log audit event
-  if (remaining === 0 && updatedRow.quotaLocked) {
-    await recordQuotaAuditLog(companyId, 'QUOTA_LOCKED', {
-      reason: 'LIMIT_REACHED_BY_RESERVATION',
-      monthlyLimit: updatedRow.monthlyLimit,
-      usedCredits: updatedRow.usedCredits,
-      reservedCredits: updatedRow.reservedCredits,
-      triggerMessageId: messageId,
-    });
-  }
-
-  return {
-    success: true,
-    status: 'ACTIVE',
-    remainingCredits: remaining,
-    usedCredits: updatedRow.usedCredits,
-    monthlyLimit: updatedRow.monthlyLimit,
-  };
-}
-
-/**
- * Releases a previously reserved credit (on AI failure, send failure, or duplicate detection).
- * Concurrency safe and never allows negative counters.
- */
-export async function releaseEmailQuota(
-  companyId: string,
-  messageId: string,
-  reason: string
-): Promise<void> {
-  try {
-    const rows = await prisma.$queryRaw<
+    const rows = await tx.$queryRaw<
       Array<{
         id: string;
         monthlyLimit: number;
@@ -444,9 +760,10 @@ export async function releaseEmailQuota(
     >`
       UPDATE "AutomationAccess"
       SET "reservedCredits" = GREATEST("reservedCredits" - 1, 0),
+          "usedCredits" = "usedCredits" + 1,
           "quotaLocked" = CASE
-            WHEN ("usedCredits" + GREATEST("reservedCredits" - 1, 0)) < "monthlyLimit" AND "adminDisabled" = false THEN false
-            ELSE "quotaLocked"
+            WHEN ("monthlyLimit" - ("usedCredits" + 1) - GREATEST("reservedCredits" - 1, 0)) <= 0 THEN true
+            ELSE false
           END,
           "updatedAt" = NOW()
       WHERE "companyId" = ${companyId}
@@ -454,83 +771,37 @@ export async function releaseEmailQuota(
       RETURNING "id", "monthlyLimit", "usedCredits", "reservedCredits", "quotaLocked", "adminDisabled"
     `;
 
-    if (rows && rows.length > 0) {
-      const row = rows[0];
-      await recordQuotaAuditLog(companyId, 'CREDIT_RELEASED', {
-        messageId,
-        reason,
-        reservedCredits: row.reservedCredits,
-        usedCredits: row.usedCredits,
-        remainingCredits: Math.max(0, row.monthlyLimit - (row.usedCredits + row.reservedCredits)),
-      });
+    if (!rows || rows.length === 0) {
+      throw new Error(`Failed to commit quota for company ${companyId}`);
     }
-  } catch (err) {
-    console.error(`[EmailQuotaService] Failed to release quota for company ${companyId}:`, err);
-  }
-}
 
-/**
- * Commits a successfully sent email reply, converting 1 reserved credit into 1 used credit.
- * Automatically engages QUOTA_LOCKED if limit is reached.
- */
-export async function commitEmailQuota(
-  companyId: string,
-  messageId: string,
-  details?: Record<string, unknown>
-): Promise<{ usedCredits: number; remainingCredits: number; isLocked: boolean }> {
-  const rows = await prisma.$queryRaw<
-    Array<{
-      id: string;
-      monthlyLimit: number;
-      usedCredits: number;
-      reservedCredits: number;
-      quotaLocked: boolean;
-      adminDisabled: boolean;
-    }>
-  >`
-    UPDATE "AutomationAccess"
-    SET "reservedCredits" = GREATEST("reservedCredits" - 1, 0),
-        "usedCredits" = "usedCredits" + 1,
-        "quotaLocked" = CASE
-          WHEN ("monthlyLimit" - ("usedCredits" + 1) - GREATEST("reservedCredits" - 1, 0)) <= 0 THEN true
-          ELSE false
-        END,
-        "updatedAt" = NOW()
-    WHERE "companyId" = ${companyId}
-      AND "automationType" = 'email'::"AutomationType"
-    RETURNING "id", "monthlyLimit", "usedCredits", "reservedCredits", "quotaLocked", "adminDisabled"
-  `;
+    const row = rows[0];
+    const remaining = Math.max(0, row.monthlyLimit - (row.usedCredits + row.reservedCredits));
+    const isLocked = row.quotaLocked || remaining <= 0;
 
-  if (!rows || rows.length === 0) {
-    throw new Error(`Failed to commit quota for company ${companyId}`);
-  }
-
-  const row = rows[0];
-  const remaining = Math.max(0, row.monthlyLimit - (row.usedCredits + row.reservedCredits));
-  const isLocked = row.quotaLocked || remaining <= 0;
-
-  await recordQuotaAuditLog(companyId, 'CREDIT_CONSUMED', {
-    messageId,
-    usedCredits: row.usedCredits,
-    monthlyLimit: row.monthlyLimit,
-    remainingCredits: remaining,
-    ...details,
-  });
-
-  if (isLocked) {
-    await recordQuotaAuditLog(companyId, 'QUOTA_LOCKED', {
-      reason: 'LIMIT_REACHED_ON_COMMIT',
+    await recordQuotaAuditLog(companyId, 'CREDIT_CONSUMED', {
+      messageId,
       usedCredits: row.usedCredits,
       monthlyLimit: row.monthlyLimit,
-      triggerMessageId: messageId,
-    });
-  }
+      remainingCredits: remaining,
+      ...details,
+    }, tx);
 
-  return {
-    usedCredits: row.usedCredits,
-    remainingCredits: remaining,
-    isLocked,
-  };
+    if (isLocked) {
+      await recordQuotaAuditLog(companyId, 'QUOTA_LOCKED', {
+        reason: 'LIMIT_REACHED_ON_COMMIT',
+        usedCredits: row.usedCredits,
+        monthlyLimit: row.monthlyLimit,
+        triggerMessageId: messageId,
+      }, tx);
+    }
+
+    return {
+      usedCredits: row.usedCredits,
+      remainingCredits: remaining,
+      isLocked,
+    };
+  }, { maxWait: 15000, timeout: 60000 });
 }
 
 /**
@@ -547,6 +818,9 @@ export async function updateMonthlyLimit(
   }
 
   const access = await ensureEmailAutomationAccess(companyId);
+  if (!access) {
+    throw new Error(`Company ${companyId} not found or cannot initialize automation access.`);
+  }
   const oldLimit = access.monthlyLimit;
   const currentUsed = access.usedCredits + access.reservedCredits;
   const newRemaining = Math.max(0, newLimit - currentUsed);
@@ -598,6 +872,9 @@ export async function setAdminAutomationDisabled(
   disabled: boolean
 ): Promise<CompanyEmailQuotaInfo> {
   const access = await ensureEmailAutomationAccess(companyId);
+  if (!access) {
+    throw new Error(`Company ${companyId} not found or cannot initialize automation access.`);
+  }
 
   await prisma.automationAccess.update({
     where: { id: access.id },
@@ -629,6 +906,9 @@ export async function resetCompanyEmailQuota(
   force: boolean = false
 ): Promise<CompanyEmailQuotaInfo> {
   const access = await ensureEmailAutomationAccess(companyId);
+  if (!access) {
+    throw new Error(`Company ${companyId} not found or cannot initialize automation access.`);
+  }
   const now = new Date();
   const nextReset = computeNextResetDate(now);
 

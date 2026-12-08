@@ -5,9 +5,15 @@ import {
   formatBusinessHoursSummary,
   WeeklyBusinessHours,
 } from '@/lib/services/companyService';
-import { processDiscoveryMessage, ProcessDiscoveryMessageResult } from '@/lib/services/aiDiscoveryService';
+import { ProcessDiscoveryMessageResult } from '@/lib/services/aiDiscoveryService';
+import { generateSimpleCompanyEmailReply } from './simpleEmailResponderService';
+import { createChatMessage } from '@/lib/services/chatService';
 import { requireAutomationAccess, AutomationType } from '@/lib/services/automationAccessService';
-import { getAutomationConnection } from '@/lib/services/automationConnectionService';
+import { getAutomationConnection, getCompanyGmailCutoffDate } from '@/lib/services/automationConnectionService';
+import {
+  evaluateCompanyAutomationReadiness,
+  isCompanyInboundAutomationAllowed,
+} from '@/lib/services/companyProfileCompletionService';
 import { createLead } from '@/lib/services/leadService';
 import { EmailProvider, ParsedInboundEmail, SendEmailResult } from './EmailProvider';
 import { getEmailProvider, getEmailProviderForCompany } from './emailProviderFactory';
@@ -26,6 +32,13 @@ import {
 } from '@/lib/services/emailQuotaService';
 import { createApprovalItem } from '@/lib/services/aiApprovalService';
 import { AiApprovalItem } from '@/lib/ai/approvalTypes';
+import { getCompanyPermissionConfig } from '@/lib/services/companyPermissionService';
+import { EmailProcessingFSM } from '@/lib/ai/orchestration/fsm';
+import { DomainControlRegistry, BusinessDomain } from '@/lib/ai/orchestration/domainRegistry';
+import { PriorityIntentResolver } from '@/lib/ai/orchestration/intentResolver';
+import { ResponseInvariantEnforcer } from '@/lib/ai/orchestration/responseInvariants';
+import { AuditRecordManager, ProcessingAuditRecord } from '@/lib/ai/orchestration/auditRecord';
+import { evaluateDraftQuestionCompleteness } from '@/lib/ai/supportQualification';
 
 // Fast in-memory deduplication caches
 const completedEmailMessageIds = new Set<string>();
@@ -77,6 +90,41 @@ export function clearEventCacheForTesting(): void {
   processedEventIds.clear();
 }
 
+export function extractGmailInternalDate(inbound: ParsedInboundEmail): number | null {
+  const ts = inbound.timestamp;
+  if (typeof ts === 'number' && !isNaN(ts) && ts > 0) return ts;
+  const metaDate = inbound.metadata?.internalDate || inbound.metadata?.gmailInternalDate;
+  if (typeof metaDate === 'number' && !isNaN(metaDate) && metaDate > 0) return metaDate;
+  if (typeof metaDate === 'string') {
+    const parsed = Number(metaDate);
+    if (!isNaN(parsed) && parsed > 0) return parsed;
+  }
+  return null;
+}
+
+export const getEmailReceivedTimestamp = extractGmailInternalDate;
+
+export interface SkippedMessageItem {
+  id: string;
+  messageId: string;
+  threadId?: string;
+  sender: string;
+  senderName: string;
+  recipient?: string;
+  subject: string;
+  snippet?: string;
+  text: string;
+  receivedAt: string;
+  classification: EmailClassificationType;
+  skipReason: string;
+  confidence?: number;
+  status: 'skipped' | 'needs_review' | 'marked_relevant' | 'reprocessed';
+  reprocessedAt?: string;
+  reprocessedResult?: string;
+  headers?: Record<string, string>;
+  allowlisted?: boolean;
+}
+
 export function extractEmailAddress(raw?: string | null): string {
   if (!raw) return '';
   const match = raw.match(/<([^>]+)>/);
@@ -90,6 +138,10 @@ export interface ProcessInboundEmailResult {
     | 'processed'
     | 'duplicate_ignored'
     | 'skipped_irrelevant'
+    | 'skipped_before_connection_date'
+    | 'invalid_internal_date'
+    | 'connection_cutoff_unknown'
+    | 'needs_review'
     | 'automation_disabled'
     | 'quota_locked'
     | 'connection_not_configured'
@@ -146,6 +198,8 @@ export function logEmailAutomationEvent(event: {
   aiCalled?: boolean;
   quotaReserved?: boolean;
   replySent?: boolean;
+  holdingResponseSent?: boolean;
+  holdingOutboundMessageId?: string;
   outboundMessageId?: string;
   error?: string;
 }): void {
@@ -164,6 +218,8 @@ export function logEmailAutomationEvent(event: {
     aiCalled: Boolean(event.aiCalled),
     quotaReserved: Boolean(event.quotaReserved),
     replySent: Boolean(event.replySent),
+    holdingResponseSent: Boolean(event.holdingResponseSent),
+    holdingOutboundMessageId: event.holdingOutboundMessageId || null,
     outboundMessageId: event.outboundMessageId || null,
     error: event.error || null,
   };
@@ -180,7 +236,7 @@ export function logEmailBatchStatus(params: {
   quota: 'reserved' | 'skipped' | 'released' | 'committed';
   ai: 'success' | 'failed' | 'skipped';
   send: 'success' | 'failed' | 'skipped';
-  final: 'PROCESSED_AND_REPLIED' | 'FAILED_TO_SEND' | 'SKIPPED' | 'QUOTA_LOCKED' | 'ERROR';
+  final: 'PROCESSED_AND_REPLIED' | 'HOLDING_RESPONSE_SENT' | 'NEEDS_APPROVAL' | 'FAILED_TO_SEND' | 'SKIPPED' | 'QUOTA_LOCKED' | 'ERROR';
 }): void {
   console.log(
     `[EmailBatch]\nmessage=${params.message}${params.thread ? `\nthread=${params.thread}` : ''}\nclassification=${params.classification}\nquota=${params.quota}\nai=${params.ai}\nsend=${params.send}\nfinal=${params.final}`
@@ -501,8 +557,8 @@ export async function releaseEmailMessageLease(
 export async function recordEmailMessageStatusInConnection(
   companyId: string,
   messageId: string,
-  status: 'in_flight' | 'processed',
-  extra?: { sender?: string; subject?: string }
+  status: 'in_flight' | 'processed' | 'skipped_irrelevant',
+  extra?: { sender?: string; subject?: string; reason?: string }
 ): Promise<void> {
   if (!companyId || !messageId) return;
   if (status === 'in_flight') {
@@ -510,12 +566,12 @@ export async function recordEmailMessageStatusInConnection(
     return;
   }
 
-  // status === 'processed'
   try {
     const entryPayload = JSON.stringify({
-      status: 'processed',
+      status,
       completedAt: Date.now(),
       sender: extra?.sender,
+      ...(extra?.reason ? { reason: extra.reason } : {}),
     });
     const rows = await prisma.$queryRaw<Array<{ id: string }>>`
       UPDATE "AutomationConnection"
@@ -548,9 +604,10 @@ export async function recordEmailMessageStatusInConnection(
     const currentMeta = (conn.metadata as Record<string, unknown>) || {};
     let processedMap = (currentMeta.processedEmailIds as Record<string, unknown>) || {};
     processedMap[messageId] = {
-      status: 'processed',
+      status,
       completedAt: Date.now(),
       sender: extra?.sender,
+      ...(extra?.reason ? { reason: extra.reason } : {}),
     };
     processedMap = pruneProcessedEmailMap(processedMap, 500);
     await prisma.automationConnection.update({
@@ -642,15 +699,20 @@ export async function isMessageAlreadyProcessed(
             completedEmailMessageIds.add(emailMsgId);
             return true;
           }
-          // If marked processed, verify whether an approval item exists or if it was an active queued inquiry
+          // If marked processed, verify whether a reply was sent or an approval item is queued
           if (entry.status === 'processed') {
+            if ((entry as { replySent?: boolean }).replySent === true) {
+              completedEmailMessageIds.add(gmailMsgId);
+              completedEmailMessageIds.add(emailMsgId);
+              return true;
+            }
             const approvalQueue = (meta.approvalQueue as Record<string, { inboundMessageId?: string }>) || {};
             const isQueued = Object.values(approvalQueue).some(
               (item) => item && (item.inboundMessageId === gmailMsgId || item.inboundMessageId === emailMsgId)
             );
             if (isQueued) {
-              completedEmailMessageIds.add(gmailMsgId);
-              completedEmailMessageIds.add(emailMsgId);
+              // Do not mark completedEmailMessageIds for pending approvals so approveAndSendItem()
+              // can still deliver the main approved reply once reviewed.
               return true;
             }
           }
@@ -674,10 +736,21 @@ export async function isMessageAlreadyProcessed(
       const approvalQueue = (meta.approvalQueue as Record<string, { inboundMessageId?: string }>) || {};
       for (const item of Object.values(approvalQueue)) {
         if (item && (item.inboundMessageId === gmailMsgId || item.inboundMessageId === emailMsgId)) {
-          completedEmailMessageIds.add(gmailMsgId);
-          completedEmailMessageIds.add(emailMsgId);
           return true;
         }
+      }
+
+      // Check SkippedEmailMessage table for terminal skipped advertisements
+      const skippedRow = await prisma.skippedEmailMessage.findFirst({
+        where: {
+          companyId,
+          providerMessageId: { in: [gmailMsgId, emailMsgId].filter(Boolean) },
+          status: 'skipped',
+        },
+        select: { id: true },
+      });
+      if (skippedRow) {
+        return true;
       }
     } catch {
       // Non-critical check failure fallback
@@ -926,6 +999,9 @@ export async function processInboundEmail(
   const gmailMsgId = (inboundMetadata.gmailMessageId as string) || rawMsgId;
   const gmailThreadId = inboundMetadata.gmailThreadId as string | undefined;
 
+  // Concept 1: Finite State Machine (FSM) Lifecycle Initialization
+  const fsm = new EmailProcessingFSM(gmailMsgId, 'unresolved');
+
   // Clean reply quotation headers and previous thread quotes from fresh message body
   inbound.text = cleanInboundEmailBody(inbound.text);
 
@@ -1005,6 +1081,9 @@ export async function processInboundEmail(
   // 2. MULTI-TENANT COMPANY RESOLUTION
   // -------------------------------------------------------------------------
   const { companyId, leadByThread } = await resolveCompanyForInboundEmail(inbound);
+  if (companyId) {
+    (fsm as unknown as { companyId: string }).companyId = companyId;
+  }
 
   if (!companyId) {
     inFlightEmailMessageIds.delete(gmailMsgId);
@@ -1030,6 +1109,44 @@ export async function processInboundEmail(
       status: 'error',
       errorCategory: 'EMAIL_PROVIDER_ERROR',
       errorMessage: 'Could not resolve target company.',
+    };
+  }
+
+  // 2.5. STRICT CONNECTION CUTOFF ENFORCEMENT (BEFORE lease/AI/quota)
+  const cutoffDate = await getCompanyGmailCutoffDate(companyId).catch(() => null);
+  const receivedEpochMs = getEmailReceivedTimestamp(inbound);
+  if (
+    cutoffDate &&
+    receivedEpochMs !== null &&
+    receivedEpochMs > 1_000_000_000_000 &&
+    receivedEpochMs < cutoffDate.getTime()
+  ) {
+    inFlightEmailMessageIds.delete(gmailMsgId);
+    inFlightEmailMessageIds.delete(rawMsgId);
+    logEmailAutomationEvent({
+      gmailMessageId: gmailMsgId,
+      threadId: gmailThreadId,
+      sender: inbound.sender,
+      subject: inbound.subject,
+      processingStatus: 'skipped_before_connection_date',
+      skippedReason: `Received (${new Date(receivedEpochMs).toISOString()}) prior to connection cutoff (${cutoffDate.toISOString()})`,
+      replySent: false,
+    });
+    logEmailBatchStatus({
+      message: gmailMsgId,
+      thread: gmailThreadId,
+      classification: 'HISTORICAL',
+      quota: 'skipped',
+      ai: 'skipped',
+      send: 'skipped',
+      final: 'SKIPPED',
+    });
+    return {
+      success: true,
+      status: 'skipped_before_connection_date',
+      errorMessage: 'Email received prior to Gmail connection cutoff date.',
+      replySent: false,
+      companyId,
     };
   }
 
@@ -1061,33 +1178,8 @@ export async function processInboundEmail(
     };
   }
 
-  // Acquire distributed lease in connection metadata with database-level atomicity
-  const lease = await tryAcquireEmailMessageLease(companyId, gmailMsgId, {
-    sender: inbound.sender,
-    subject: inbound.subject,
-  });
-  if (!lease.acquired) {
-    inFlightEmailMessageIds.delete(gmailMsgId);
-    inFlightEmailMessageIds.delete(rawMsgId);
-    completedEmailMessageIds.add(gmailMsgId);
-    completedEmailMessageIds.add(rawMsgId);
-    logEmailAutomationEvent({
-      gmailMessageId: gmailMsgId,
-      sender: inbound.sender,
-      subject: inbound.subject,
-      processingStatus: 'duplicate_ignored',
-      skippedReason: `Atomic lease acquisition rejected: ${lease.reason}`,
-    });
-    return {
-      success: true,
-      status: 'duplicate_ignored',
-      errorCategory: 'EMAIL_WEBHOOK_DUPLICATE',
-      companyId,
-    };
-  }
-
   // -------------------------------------------------------------------------
-  // 3. AUTOMATION ACCESS CONTROL CHECK
+  // 3. AUTOMATION ACCESS CONTROL & CONNECTION CHECK (BEFORE acquiring DB lease)
   // -------------------------------------------------------------------------
   const accessCheck = await requireAutomationAccess(companyId, AutomationType.email);
   if (!accessCheck.allowed) {
@@ -1118,9 +1210,6 @@ export async function processInboundEmail(
     };
   }
 
-  // -------------------------------------------------------------------------
-  // 4. CONNECTION CHECK
-  // -------------------------------------------------------------------------
   const connection = await getAutomationConnection(companyId, AutomationType.email);
   if (connection.status === ConnectionStatus.disconnected) {
     inFlightEmailMessageIds.delete(gmailMsgId);
@@ -1137,6 +1226,56 @@ export async function processInboundEmail(
       status: 'connection_not_configured',
       errorCategory: 'EMAIL_CONNECTION_NOT_CONFIGURED',
       errorMessage: 'Email channel is disconnected. Please reconnect your provider.',
+      companyId,
+    };
+  }
+
+  // Mandatory Company Information & Explicit Activation Guard
+  const isReprocessingManual = Boolean(inboundMetadata.isReprocessing);
+  if (!isReprocessingManual) {
+    const readiness = await evaluateCompanyAutomationReadiness(companyId);
+    if (!isCompanyInboundAutomationAllowed(readiness)) {
+      inFlightEmailMessageIds.delete(gmailMsgId);
+      inFlightEmailMessageIds.delete(rawMsgId);
+      logEmailAutomationEvent({
+        gmailMessageId: gmailMsgId,
+        threadId: gmailThreadId,
+        sender: inbound.sender,
+        subject: inbound.subject,
+        processingStatus: 'automation_disabled',
+        skippedReason: readiness.statusReason,
+      });
+      return {
+        success: false,
+        status: 'automation_disabled',
+        errorCategory: 'EMAIL_AUTOMATION_DISABLED',
+        errorMessage: readiness.statusReason,
+        companyId,
+      };
+    }
+  }
+
+  // Acquire distributed lease in connection metadata with database-level atomicity
+  const lease = await tryAcquireEmailMessageLease(companyId, gmailMsgId, {
+    sender: inbound.sender,
+    subject: inbound.subject,
+  });
+  if (!lease.acquired) {
+    inFlightEmailMessageIds.delete(gmailMsgId);
+    inFlightEmailMessageIds.delete(rawMsgId);
+    completedEmailMessageIds.add(gmailMsgId);
+    completedEmailMessageIds.add(rawMsgId);
+    logEmailAutomationEvent({
+      gmailMessageId: gmailMsgId,
+      sender: inbound.sender,
+      subject: inbound.subject,
+      processingStatus: 'duplicate_ignored',
+      skippedReason: `Atomic lease acquisition rejected: ${lease.reason}`,
+    });
+    return {
+      success: true,
+      status: 'duplicate_ignored',
+      errorCategory: 'EMAIL_WEBHOOK_DUPLICATE',
       companyId,
     };
   }
@@ -1161,6 +1300,10 @@ export async function processInboundEmail(
     inFlightEmailMessageIds.delete(rawMsgId);
     completedEmailMessageIds.add(gmailMsgId);
     completedEmailMessageIds.add(rawMsgId);
+    await recordEmailMessageStatusInConnection(companyId, gmailMsgId, 'skipped_irrelevant', {
+      sender: inbound.sender,
+      reason: 'Own outbound message',
+    }).catch(() => {});
 
     // If an existing lead/thread exists and the message isn't stored yet, record it as an agent message
     if (leadByThread) {
@@ -1286,12 +1429,14 @@ export async function processInboundEmail(
   try {
     if (isSameThread) {
       const priorChat = await prisma.chatMessage.findMany({
-        where: {
-          OR: [
-            ...(gmailThreadId ? [{ extractedDataSnapshot: { path: ['gmailThreadId'], equals: gmailThreadId } }] : []),
-            ...((leadByThread as { id?: string })?.id ? [{ leadId: (leadByThread as { id: string }).id }] : []),
-          ],
-        },
+        where: gmailThreadId
+          ? {
+              lead: { companyId },
+              extractedDataSnapshot: { path: ['gmailThreadId'], equals: gmailThreadId },
+            }
+          : {
+              leadId: (leadByThread as { id: string }).id,
+            },
         orderBy: { createdAt: 'desc' },
         take: 10,
       });
@@ -1369,8 +1514,7 @@ export async function processInboundEmail(
 
   const isCustomerInquiry =
     classificationType === 'CUSTOMER_INQUIRY' &&
-    classificationResult.requiresReply !== false &&
-    classificationResult.confidence >= 0.75;
+    classificationResult.requiresReply !== false;
 
   logEmailAutomationEvent({
     gmailMessageId: gmailMsgId,
@@ -1392,44 +1536,78 @@ export async function processInboundEmail(
   // 6. NON-INQUIRY FILTERING (Promotions, Newsletters, Automated, Spam, Courtesy)
   // -------------------------------------------------------------------------
   if (!isCustomerInquiry) {
+    fsm.transitionTo('SKIPPED', classificationResult.reason || 'Classified as non-inquiry advertisement or automated');
     completedEmailMessageIds.add(gmailMsgId);
     completedEmailMessageIds.add(rawMsgId);
     inFlightEmailMessageIds.delete(gmailMsgId);
     inFlightEmailMessageIds.delete(rawMsgId);
 
-    // Scenario: existing conversation in active thread (e.g. Courtesy "Thanks" or status note)
-    if (leadByThread) {
-      const existingLead = leadByThread as { id: string; companyId: string };
-      await prisma.lead.update({
-        where: { id: existingLead.id },
-        data: { lastActive: new Date() },
-      });
+    const receivedDate =
+      receivedEpochMs && receivedEpochMs > 1_000_000_000_000
+        ? new Date(receivedEpochMs)
+        : new Date();
+    const skippedItem: SkippedMessageItem = {
+      id: gmailMsgId,
+      messageId: gmailMsgId,
+      threadId: gmailThreadId,
+      sender: inbound.sender,
+      senderName: inbound.senderName || cleanSender || inbound.sender,
+      recipient: inbound.recipient,
+      subject: inbound.subject || '(No Subject)',
+      snippet: inbound.text.trim().slice(0, 180),
+      text: inbound.text.trim(),
+      receivedAt: receivedDate.toISOString(),
+      classification: classificationType,
+      skipReason: classificationResult.reason || 'Genuine promotional advertisement detected',
+      confidence: classificationResult.confidence,
+      status: 'skipped',
+      headers: inbound.rawHeaders,
+    };
 
-      await prisma.chatMessage.create({
-        data: {
-          leadId: existingLead.id,
-          sender: MessageSender.client,
+    try {
+      await prisma.skippedEmailMessage.upsert({
+        where: {
+          companyId_providerMessageId: {
+            companyId,
+            providerMessageId: gmailMsgId,
+          },
+        },
+        create: {
+          id: `skip_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          companyId,
+          providerMessageId: gmailMsgId,
+          threadId: gmailThreadId || null,
+          fromEmail: inbound.sender,
+          fromName: inbound.senderName || null,
+          recipient: inbound.recipient || null,
+          subject: inbound.subject || '(No Subject)',
+          snippet: inbound.text.trim().slice(0, 180),
           text: inbound.text.trim(),
-          extractedDataSnapshot: {
-            gmailMessageId: gmailMsgId,
-            emailMessageId: rawMsgId,
-            gmailThreadId,
-            channel: 'email',
-            classification: classificationType,
+          classification: classificationType,
+          skipReason: skippedItem.skipReason,
+          confidence: classificationResult.confidence,
+          status: 'skipped',
+          allowlisted: false,
+          metadata: {
             intent: classificationResult.intent,
-            confidence: classificationResult.confidence,
-            classificationReason: classificationResult.reason,
             classifiedAt: new Date().toISOString(),
-            status: 'processed',
-            replySent: false,
           } as unknown as Prisma.InputJsonValue,
+          receivedAt: receivedDate,
+        },
+        update: {
+          classification: classificationType,
+          skipReason: skippedItem.skipReason,
+          status: 'skipped',
         },
       });
+    } catch (skipDbErr) {
+      console.warn('[Email Automation] SkippedEmailMessage DB upsert warning:', (skipDbErr as Error).message);
     }
 
-    // Persist classification in connection metadata for review and debugging
+    // Persist classification and skipped ad item in connection metadata
     try {
-      const currentMeta = (connection.metadata as Record<string, unknown>) || {};
+      const latestConn = await prisma.automationConnection.findUnique({ where: { id: connection.id } });
+      const currentMeta = ((latestConn?.metadata || connection.metadata) as Record<string, unknown>) || {};
       const processedEmailIds = (currentMeta.processedEmailIds as Record<string, unknown>) || {};
       processedEmailIds[gmailMsgId] = {
         status: 'skipped_irrelevant',
@@ -1440,6 +1618,13 @@ export async function processInboundEmail(
         classifiedAt: new Date().toISOString(),
         replySent: false,
       };
+      const existingSkipped = Array.isArray(currentMeta.skippedMessages)
+        ? (currentMeta.skippedMessages as SkippedMessageItem[])
+        : [];
+      const mergedSkipped = [
+        skippedItem,
+        ...existingSkipped.filter((m) => m.messageId !== gmailMsgId && m.id !== gmailMsgId),
+      ].slice(0, 200);
 
       await prisma.automationConnection.update({
         where: { id: connection.id },
@@ -1447,6 +1632,7 @@ export async function processInboundEmail(
           metadata: {
             ...currentMeta,
             processedEmailIds,
+            skippedMessages: mergedSkipped,
           } as unknown as Prisma.InputJsonValue,
         },
       });
@@ -1561,7 +1747,8 @@ export async function processInboundEmail(
   // Never call Gemini when the company has zero available credits or is quota-locked.
   const quotaReservation = await reserveEmailQuota(companyId, gmailMsgId);
   if (!quotaReservation.success) {
-    // Quota exhausted or admin disabled: do NOT retry repeatedly.
+    // Quota exhausted or admin disabled: release lease cleanly and do NOT retry repeatedly.
+    await releaseEmailMessageLease(companyId, gmailMsgId, lease.leaseToken).catch(() => {});
     completedEmailMessageIds.add(gmailMsgId);
     completedEmailMessageIds.add(rawMsgId);
     inFlightEmailMessageIds.delete(gmailMsgId);
@@ -1612,42 +1799,68 @@ export async function processInboundEmail(
   }
 
   // -------------------------------------------------------------------------
-  // 8. PROCESS MESSAGE VIA AI REQUIREMENT DISCOVERY
+  // 8. SIMPLE DETERMINISTIC COMPANY DATASET REPLY GENERATION (NO AI APPROVAL)
   // -------------------------------------------------------------------------
   const quotaReserved = true;
   let quotaSettled = false;
+  let priorityIntentInfo: ReturnType<typeof PriorityIntentResolver.resolveIntent> | undefined;
 
   try {
-    let discoveryResult: ProcessDiscoveryMessageResult;
+    const connectionMetadata = (connection.metadata as Record<string, unknown>) || {};
+    const companySenderAddress =
+      connection.displayName ||
+      (connectionMetadata.googleEmail as string) ||
+      (connectionMetadata.inboundEmail as string) ||
+      undefined;
+
+    let replyText = '';
+    let requiresReply = true;
+    let templateType = 'COMPANY_DATASET_MATCHED';
+    let matchedKnowledgeIds: string[] = [];
+    let usedAiPolish = false;
+
     try {
       if (inboundMetadata.simulateAiError) {
-        throw new Error('Simulated Gemini API quota limit exceeded (429)');
+        throw new Error('Simulated response generation error (429)');
       }
 
-      discoveryResult = await processDiscoveryMessage({
-        leadId: lead.id,
+      if (fsm.currentState === 'RECEIVED') {
+        fsm.transitionTo('UNDERSTANDING', 'Customer inquiry verified; analyzing questions');
+      }
+
+      priorityIntentInfo = PriorityIntentResolver.resolveIntent({
         messageText: inbound.text,
-        emailMessageId: inbound.messageId,
-        companyContext,
-        providerMetadata: {
-          channel: 'email',
-          subject: inbound.subject,
-          sender: inbound.sender,
-          senderName: inbound.senderName,
-          recipient: inbound.recipient,
-          inReplyTo: inbound.inReplyTo,
-          references: inbound.references,
-          gmailMessageId: gmailMsgId,
-          gmailThreadId,
-          isSameThread: Boolean(isSameThread),
-          classification: classificationType,
-          intent: classificationResult.intent,
-          previousIntent: threadContext?.previousIntent,
-          confidence: classificationResult.confidence,
-          classificationReason: classificationResult.reason,
-          classifiedAt: new Date().toISOString(),
-        },
+        subject: inbound.subject,
+        previousThreadIntent: threadContext?.previousIntent,
+        classifiedIntent: classificationResult.intent,
+        isSameThread: Boolean(isSameThread),
       });
+
+      fsm.transitionTo('INTENT_RESOLVED', `Resolved intent: ${priorityIntentInfo.resolvedIntent}`);
+      fsm.transitionTo('KNOWLEDGE_RETRIEVAL', 'Searching company dataset');
+      fsm.transitionTo('ANSWERABILITY_CHECK', 'Matching saved company facts');
+      fsm.transitionTo('RESPONSE_GENERATION', 'Applying company reply template');
+      fsm.transitionTo('RESPONSE_VALIDATION', 'Validating grounded response');
+
+      const simpleResult = await generateSimpleCompanyEmailReply({
+        companyId,
+        companyContext,
+        subject: inbound.subject,
+        messageText: inbound.text,
+        senderEmail: inbound.sender,
+        senderName: inbound.senderName || lead.clientName,
+        supportEmail: companySenderAddress,
+        intent: priorityIntentInfo.resolvedIntent,
+        isSameThread: Boolean(isSameThread),
+        priorMessages: threadContext?.priorMessages,
+      });
+
+      replyText = simpleResult.reply;
+      requiresReply = simpleResult.requiresReply;
+      templateType = simpleResult.templateType;
+      matchedKnowledgeIds = simpleResult.matchedKnowledgeIds;
+      usedAiPolish = simpleResult.usedAiWordingPolish;
+
       console.log('[REAL_GMAIL_INBOUND_TRACE]', {
         MESSAGE_ID: gmailMsgId || inbound.messageId,
         THREAD_ID: gmailThreadId,
@@ -1655,25 +1868,18 @@ export async function processInboundEmail(
         FROM: inbound.sender,
         SUBJECT: inbound.subject,
         CLASSIFICATION: classificationType,
-        INTENT: classificationResult.intent,
-        CLASSIFICATION_REASON: classificationResult.reason,
+        INTENT: priorityIntentInfo.resolvedIntent,
         COMPANY_ID: companyId,
         COMPANY_NAME: companyContext.name,
-        COMPANY_INDUSTRY: companyContext.industry,
-        COMPANY_SERVICES: companyContext.services || [],
-        AI_CALLED: true,
-        AI_RESPONSE_PREVIEW: (discoveryResult.reply || '').substring(0, 140),
-        VALIDATOR_RESULT: discoveryResult.validationResult ? (discoveryResult.validationResult.isValid ? 'VALID' : `INVALID: ${discoveryResult.validationResult.issues.join('; ')}`) : 'SKIPPED',
-        FALLBACK_USED: Boolean(discoveryResult.usedFallback),
-        FALLBACK_REASON: discoveryResult.fallbackReason || null,
-        FINAL_RESPONSE_PREVIEW: (discoveryResult.reply || '').substring(0, 140),
+        TEMPLATE_TYPE: templateType,
+        MATCHED_KNOWLEDGE_COUNT: matchedKnowledgeIds.length,
+        AI_POLISH_USED: usedAiPolish,
+        FINAL_RESPONSE_PREVIEW: (replyText || '').substring(0, 140),
       });
-    } catch (aiErr) {
-      // AI processing failure: release reservation so 0 credits are consumed!
-      await releaseEmailQuota(companyId, gmailMsgId, 'AI_GENERATION_FAILED');
+    } catch (genErr) {
+      await releaseEmailQuota(companyId, gmailMsgId, 'RESPONSE_GENERATION_FAILED');
       quotaSettled = true;
-
-      // Do NOT mark as read, remove from memory to keep retryable
+      await releaseEmailMessageLease(companyId, gmailMsgId, lease.leaseToken);
       removeEmailIdFromMemory(gmailMsgId);
       removeEmailIdFromMemory(rawMsgId);
       logEmailAutomationEvent({
@@ -1686,25 +1892,16 @@ export async function processInboundEmail(
         confidence: classificationResult.confidence,
         reason: classificationResult.reason,
         processingStatus: 'error',
-        aiCalled: true,
+        aiCalled: false,
         quotaReserved: true,
         replySent: false,
-        error: (aiErr as Error).message,
-      });
-      logEmailBatchStatus({
-        message: gmailMsgId,
-        thread: gmailThreadId,
-        classification: classificationType,
-        quota: 'released',
-        ai: 'failed',
-        send: 'skipped',
-        final: 'ERROR',
+        error: (genErr as Error).message,
       });
       return {
         success: false,
         status: 'error',
         errorCategory: 'EMAIL_PROVIDER_ERROR',
-        errorMessage: (aiErr as Error).message,
+        errorMessage: (genErr as Error).message,
         leadId: lead.id,
         companyId,
         classification: classificationType,
@@ -1714,666 +1911,423 @@ export async function processInboundEmail(
       };
     }
 
-  // -------------------------------------------------------------------------
-  // 9. DYNAMIC PROVIDER RESOLUTION
-  // -------------------------------------------------------------------------
-  let activeProvider = customProvider;
-  if (!activeProvider) {
-    try {
-      activeProvider = await getEmailProviderForCompany(companyId);
-    } catch {
-      activeProvider = defaultProvider;
+    // Store incoming customer email message ONCE in Neon PostgreSQL (deduplicated by gmailMessageId)
+    const receivedAtIso =
+      receivedEpochMs && receivedEpochMs > 1_000_000_000_000
+        ? new Date(receivedEpochMs).toISOString()
+        : new Date().toISOString();
+
+    const existingClientMsg = await prisma.chatMessage.findFirst({
+      where: {
+        leadId: lead.id,
+        sender: MessageSender.client,
+        OR: [
+          { extractedDataSnapshot: { path: ['gmailMessageId'], equals: gmailMsgId } },
+          { extractedDataSnapshot: { path: ['emailMessageId'], equals: rawMsgId } },
+        ],
+      },
+      select: { id: true, extractedDataSnapshot: true },
+    });
+
+    const incomingSnapshot: Record<string, unknown> = {
+      channel: 'email',
+      gmailMessageId: gmailMsgId,
+      emailMessageId: rawMsgId,
+      gmailThreadId: gmailThreadId || null,
+      subject: inbound.subject,
+      sender: inbound.sender,
+      senderEmail: cleanSenderEmail,
+      senderName: inbound.senderName || lead.clientName || null,
+      receivedAt: receivedAtIso,
+      classification: classificationType,
+      intent: priorityIntentInfo?.resolvedIntent || classificationResult.intent,
+      templateType,
+      matchedKnowledgeIds,
+      status: 'received',
+    };
+
+    let clientChatMsgId = existingClientMsg?.id ?? null;
+    let clientChatSnapshot =
+      (existingClientMsg?.extractedDataSnapshot as Record<string, unknown> | null) || incomingSnapshot;
+
+    if (!existingClientMsg) {
+      const createdClientMsg = await createChatMessage(
+        {
+          leadId: lead.id,
+          sender: MessageSender.client,
+          text: inbound.text.trim(),
+          extractedDataSnapshot: incomingSnapshot as unknown as Prisma.InputJsonValue,
+        },
+        companyId
+      );
+      clientChatMsgId = createdClientMsg.id;
+      clientChatSnapshot = incomingSnapshot;
     }
-  }
 
-  // -------------------------------------------------------------------------
-  // 10. CONVERSATIONAL STATE & COURTESY CLOSING GUARD (PHASE 3)
-  // -------------------------------------------------------------------------
-  const validationHasIssues = Boolean(discoveryResult.validationResult && !discoveryResult.validationResult.isValid);
-
-  // If no reply is required (courtesy closing, NO_RESPONSE_NEEDED) — never drop legitimate inquiries with validation issues!
-  if (
-    !validationHasIssues &&
-    (discoveryResult.requiresReply === false ||
-      !discoveryResult.reply ||
-      discoveryResult.reply.trim() === '' ||
-      discoveryResult.conversationState === 'NO_RESPONSE_NEEDED')
-  ) {
-    const reason =
-      discoveryResult.conversationState === 'NO_RESPONSE_NEEDED'
-        ? 'NO_RESPONSE_NEEDED'
-        : 'NO_REPLY_REQUIRED';
-
-    // Release the reserved quota immediately - 0 credits consumed!
-    await releaseEmailQuota(companyId, gmailMsgId, reason);
-    quotaSettled = true;
-
-    // Mark message as read in Gmail so Sync Inbox does not re-fetch it
-    if (activeProvider.markAsRead && gmailMsgId) {
+    // -------------------------------------------------------------------------
+    // 9. DYNAMIC PROVIDER RESOLUTION
+    // -------------------------------------------------------------------------
+    let activeProvider = customProvider;
+    if (!activeProvider) {
       try {
-        await activeProvider.markAsRead(gmailMsgId);
-      } catch (readErr) {
-        console.warn(`[Email Automation] Failed to mark message ${gmailMsgId} as read:`, readErr);
+        activeProvider = await getEmailProviderForCompany(companyId);
+      } catch {
+        activeProvider = defaultProvider;
       }
     }
 
-    // Mark completed in memory
-    completedEmailMessageIds.add(gmailMsgId);
-    completedEmailMessageIds.add(rawMsgId);
-    inFlightEmailMessageIds.delete(gmailMsgId);
-    inFlightEmailMessageIds.delete(rawMsgId);
-
-    // Record idempotency in connection metadata
-    try {
-      const currentMeta = (connection.metadata as Record<string, unknown>) || {};
-      const processedEmailIds = (currentMeta.processedEmailIds as Record<string, unknown>) || {};
-      processedEmailIds[gmailMsgId] = {
-        status: 'processed_no_reply',
+    // -------------------------------------------------------------------------
+    // 10. COURTESY CLOSING GUARD (No reply needed on closing thanks)
+    // -------------------------------------------------------------------------
+    if (!requiresReply || !replyText || replyText.trim() === '') {
+      await releaseEmailQuota(companyId, gmailMsgId, 'NO_RESPONSE_NEEDED');
+      quotaSettled = true;
+      if (clientChatMsgId) {
+        await prisma.chatMessage
+          .update({
+            where: { id: clientChatMsgId },
+            data: {
+              extractedDataSnapshot: {
+                ...clientChatSnapshot,
+                status: 'no_reply_needed',
+              } as unknown as Prisma.InputJsonValue,
+            },
+          })
+          .catch(() => {});
+      }
+      if (activeProvider.markAsRead && gmailMsgId) {
+        await activeProvider.markAsRead(gmailMsgId).catch(() => {});
+      }
+      completedEmailMessageIds.add(gmailMsgId);
+      completedEmailMessageIds.add(rawMsgId);
+      inFlightEmailMessageIds.delete(gmailMsgId);
+      inFlightEmailMessageIds.delete(rawMsgId);
+      try {
+        const latestConn = await prisma.automationConnection.findUnique({ where: { id: connection.id } });
+        const currentMeta = ((latestConn?.metadata || connection.metadata) as Record<string, unknown>) || {};
+        const processedEmailIds = (currentMeta.processedEmailIds as Record<string, unknown>) || {};
+        processedEmailIds[gmailMsgId] = {
+          status: 'processed_no_reply',
+          classification: classificationType,
+          intent: classificationResult.intent,
+          processedAt: new Date().toISOString(),
+          replySent: false,
+        };
+        await prisma.automationConnection.update({
+          where: { id: connection.id },
+          data: {
+            metadata: { ...currentMeta, processedEmailIds } as unknown as Prisma.InputJsonValue,
+          },
+        });
+      } catch {}
+      return {
+        success: true,
+        status: 'processed',
         classification: classificationType,
+        category: classificationCategory,
         intent: classificationResult.intent,
-        confidence: classificationResult.confidence,
-        reason: classificationResult.reason,
-        conversationState: discoveryResult.conversationState,
-        validationIssues: discoveryResult.validationResult?.issues || [],
-        processedAt: new Date().toISOString(),
+        classificationDetails: classificationResult,
+        leadId: lead.id,
+        companyId,
         replySent: false,
       };
-
-      await prisma.automationConnection.update({
-        where: { id: connection.id },
-        data: {
-          metadata: {
-            ...currentMeta,
-            processedEmailIds,
-          } as unknown as Prisma.InputJsonValue,
-        },
-      });
-    } catch (metaErr) {
-      console.warn('[Email Automation] Non-critical metadata update failed:', metaErr);
     }
 
-    logEmailAutomationEvent({
-      gmailMessageId: gmailMsgId,
-      threadId: gmailThreadId,
-      sender: inbound.sender,
-      subject: inbound.subject,
-      classification: classificationType,
-      intent: classificationResult.intent,
-      confidence: classificationResult.confidence,
-      reason: classificationResult.reason,
-      processingStatus: 'no_reply_needed',
-      aiCalled: true,
-      quotaReserved: true,
-      replySent: false,
-    });
-
-    logEmailBatchStatus({
-      message: gmailMsgId,
-      thread: gmailThreadId,
-      classification: classificationType,
-      quota: 'released',
-      ai: 'success',
-      send: 'skipped',
-      final: 'SKIPPED',
-    });
-
-    return {
-      success: true,
-      status: 'processed',
-      classification: classificationType,
-      category: classificationCategory,
-      intent: classificationResult.intent,
-      classificationDetails: classificationResult,
-      leadId: lead.id,
-      companyId,
-      briefCreated: discoveryResult.briefCreated,
-      readyForBrief: discoveryResult.readyForBrief,
-      aiResult: discoveryResult,
-      replySent: false,
-    };
-  }
-
-  // -------------------------------------------------------------------------
-  // 11. SAFETY REQUIREMENT: FINAL GUARDS IMMEDIATELY BEFORE OUTBOUND SEND
-  // -------------------------------------------------------------------------
-  // Guard 1: Must be genuine client inquiry
-  if (classificationType !== 'CUSTOMER_INQUIRY') {
-    await releaseEmailQuota(companyId, gmailMsgId, 'NOT_CLIENT_INQUIRY');
-    quotaSettled = true;
-    console.warn(`[Safety Guard] Aborting send: email is not classified as genuine client inquiry (${classificationType}).`);
-    inFlightEmailMessageIds.delete(gmailMsgId);
-    inFlightEmailMessageIds.delete(rawMsgId);
-    logEmailBatchStatus({
-      message: gmailMsgId,
-      thread: gmailThreadId,
-      classification: classificationType,
-      quota: 'released',
-      ai: 'success',
-      send: 'skipped',
-      final: 'SKIPPED',
-    });
-    return {
-      success: false,
-      status: 'skipped_irrelevant',
-      classification: classificationType,
-      category: classificationCategory,
-      intent: classificationResult.intent,
-      classificationDetails: classificationResult,
-      errorMessage: 'Blocked by safety guard: Not a genuine client inquiry.',
-    };
-  }
-
-  // Guard 2: Must NOT have already been sent an outbound reply
-  const alreadyRepliedGuard = await hasOutboundReplyAlreadyBeenSent(
-    gmailMsgId,
-    rawMsgId,
-    companyId,
-    activeProvider,
-    gmailThreadId
-  );
-  if (alreadyRepliedGuard) {
-    await releaseEmailQuota(companyId, gmailMsgId, 'ALREADY_REPLIED');
-    quotaSettled = true;
-    console.warn(`[Safety Guard] Aborting send: message ${gmailMsgId} was already replied.`);
-    completedEmailMessageIds.add(gmailMsgId);
-    completedEmailMessageIds.add(rawMsgId);
-    inFlightEmailMessageIds.delete(gmailMsgId);
-    inFlightEmailMessageIds.delete(rawMsgId);
-    logEmailBatchStatus({
-      message: gmailMsgId,
-      thread: gmailThreadId,
-      classification: classificationType,
-      quota: 'released',
-      ai: 'success',
-      send: 'skipped',
-      final: 'SKIPPED',
-    });
-    return {
-      success: true,
-      status: 'duplicate_ignored',
-      errorCategory: 'EMAIL_WEBHOOK_DUPLICATE',
-    };
-  }
-
-  // Guard 3: Lease fencing check — confirm that this worker still holds the valid lease token
-  if (lease.leaseToken) {
-    const isLeaseStillHeld = await verifyEmailMessageLease(companyId, gmailMsgId, lease.leaseToken);
-    if (!isLeaseStillHeld) {
-      await releaseEmailQuota(companyId, gmailMsgId, 'LEASE_LOST_BEFORE_SEND');
+    // -------------------------------------------------------------------------
+    // 11. SENDING PERMISSIONS & OUTBOUND PAUSE CHECK (NO AI APPROVAL ROUTING)
+    // -------------------------------------------------------------------------
+    const companyPermissionConfig = await getCompanyPermissionConfig(companyId);
+    if (companyPermissionConfig?.outboundPaused) {
+      await releaseEmailQuota(companyId, gmailMsgId, 'OUTBOUND_PAUSED');
       quotaSettled = true;
-      console.warn(`[Safety Guard] Lease ownership lost or expired for message ${gmailMsgId}. Aborting send to prevent duplicate reply.`);
+      if (clientChatMsgId) {
+        await prisma.chatMessage
+          .update({
+            where: { id: clientChatMsgId },
+            data: {
+              extractedDataSnapshot: {
+                ...clientChatSnapshot,
+                status: 'outbound_paused',
+              } as unknown as Prisma.InputJsonValue,
+            },
+          })
+          .catch(() => {});
+      }
+      await releaseEmailMessageLease(companyId, gmailMsgId, lease.leaseToken).catch(() => {});
+      inFlightEmailMessageIds.delete(gmailMsgId);
+      inFlightEmailMessageIds.delete(rawMsgId);
+
+      logEmailAutomationEvent({
+        gmailMessageId: gmailMsgId,
+        threadId: gmailThreadId,
+        sender: inbound.sender,
+        subject: inbound.subject,
+        classification: classificationType,
+        intent: classificationResult.intent,
+        processingStatus: 'outbound_paused',
+        skippedReason: 'Company outbound sending is paused',
+        aiCalled: usedAiPolish,
+        quotaReserved: false,
+        replySent: false,
+      });
+
+      return {
+        success: true,
+        status: 'processed',
+        classification: classificationType,
+        category: classificationCategory,
+        intent: classificationResult.intent,
+        classificationDetails: classificationResult,
+        leadId: lead.id,
+        companyId,
+        replySent: false,
+        holdingResponseSent: false,
+      };
+    }
+
+    // Guard 1: Classification safety check
+    if (classificationType !== 'CUSTOMER_INQUIRY') {
+      await releaseEmailQuota(companyId, gmailMsgId, 'NOT_CLIENT_INQUIRY');
+      quotaSettled = true;
+      await releaseEmailMessageLease(companyId, gmailMsgId, lease.leaseToken).catch(() => {});
+      return {
+        success: false,
+        status: 'skipped_irrelevant',
+        classification: classificationType,
+        category: classificationCategory,
+        intent: classificationResult.intent,
+        classificationDetails: classificationResult,
+        errorMessage: 'Blocked by safety guard: Not a customer correspondence email.',
+      };
+    }
+
+    // Guard 2: Deduplicate already-replied messages
+    const alreadyRepliedGuard = await hasOutboundReplyAlreadyBeenSent(
+      gmailMsgId,
+      rawMsgId,
+      companyId,
+      activeProvider,
+      gmailThreadId
+    );
+    if (alreadyRepliedGuard) {
+      await releaseEmailQuota(companyId, gmailMsgId, 'ALREADY_REPLIED');
+      quotaSettled = true;
+      completedEmailMessageIds.add(gmailMsgId);
+      completedEmailMessageIds.add(rawMsgId);
       inFlightEmailMessageIds.delete(gmailMsgId);
       inFlightEmailMessageIds.delete(rawMsgId);
       return {
-        success: false,
+        success: true,
         status: 'duplicate_ignored',
         errorCategory: 'EMAIL_WEBHOOK_DUPLICATE',
-        errorMessage: 'Lease expired or claimed by another worker before send',
       };
     }
-  }
 
-  // -------------------------------------------------------------------------
-  // 11. GENERATE AND SEND OUTBOUND EMAIL REPLY
-  // -------------------------------------------------------------------------
-  const connectionMetadata = (connection.metadata as Record<string, unknown>) || {};
-  const companySenderAddress =
-    connection.displayName ||
-    (connectionMetadata.googleEmail as string) ||
-    (connectionMetadata.inboundEmail as string) ||
-    undefined;
-
-  const replySubject = inbound.subject.toLowerCase().startsWith('re:')
-    ? inbound.subject
-    : `Re: ${inbound.subject}`;
-
-  const referencesHeader = inbound.references
-    ? `${inbound.references} ${inbound.messageId}`
-    : inbound.messageId;
-
-  const formattedHtml = generateEmailReplyHtml({
-    leadName: lead && 'clientName' in lead ? (lead.clientName as string) : 'Valued Client',
-    replyText: discoveryResult.reply,
-    options: discoveryResult.options,
-    readyForBrief: discoveryResult.readyForBrief,
-  });
-
-  // -------------------------------------------------------------------------
-  // 11. APPROVAL QUEUE & HOLDING RESPONSE CHECK (PHASE 2)
-  // -------------------------------------------------------------------------
-  const permEval = discoveryResult.permissionEvaluation;
-  const requiresApproval =
-    validationHasIssues ||
-    Boolean(
-      permEval &&
-        (permEval.decision === 'NEEDS_APPROVAL' ||
-          permEval.decision === 'BLOCKED' ||
-          permEval.requiresCompanyApproval)
-    );
-
-  if (requiresApproval) {
-    const effectivePermEval = permEval ? { ...permEval, reasons: [...permEval.reasons] } : {
-      decision: 'NEEDS_APPROVAL' as const,
-      riskLevel: 'HIGH' as const,
-      reasons: ['Draft requires human review before dispatch.'],
-      suggestedAction: 'REQUEST_APPROVAL',
-      restrictedTopics: [] as string[],
-      requiresCompanyApproval: true,
-      customerHoldingResponse: undefined,
-    };
-
-    if (validationHasIssues && discoveryResult.validationResult) {
-      for (const issue of discoveryResult.validationResult.issues) {
-        if (!effectivePermEval.reasons.includes(issue)) {
-          effectivePermEval.reasons.push(issue);
-        }
+    // Guard 3: Lease fencing check
+    if (lease.leaseToken) {
+      const isLeaseStillHeld = await verifyEmailMessageLease(companyId, gmailMsgId, lease.leaseToken);
+      if (!isLeaseStillHeld) {
+        await releaseEmailQuota(companyId, gmailMsgId, 'LEASE_LOST_BEFORE_SEND');
+        quotaSettled = true;
+        inFlightEmailMessageIds.delete(gmailMsgId);
+        inFlightEmailMessageIds.delete(rawMsgId);
+        return {
+          success: false,
+          status: 'duplicate_ignored',
+          errorCategory: 'EMAIL_WEBHOOK_DUPLICATE',
+          errorMessage: 'Lease expired or claimed by another worker before send',
+        };
       }
     }
 
-    const holdingText = effectivePermEval.customerHoldingResponse;
-    let holdingSendResult: { success: boolean; providerMessageId?: string; error?: string } = { success: false };
+    // -------------------------------------------------------------------------
+    // 12. DIRECT GMAIL SEND WITH RECONCILIATION & FAILURE RECOVERY
+    // -------------------------------------------------------------------------
+    fsm.transitionTo('READY_TO_SEND', 'Company dataset template verified; ready to send directly');
 
-    // In accordance with safety policies, never automatically send a generic holding fallback to client project inquiries.
-    // Holding responses are only dispatched for explicit leadership escalations (e.g. commission proposals, commercial equity, unapproved guarantees, or blocked decisions).
-    const shouldSendHoldingResponse =
-      Boolean(holdingText && holdingText.trim().length > 0) &&
-      (effectivePermEval.decision === 'BLOCKED' ||
-        effectivePermEval.suggestedAction === 'ESCALATE_TO_LEADERSHIP_AND_SEND_HOLDING_RESPONSE' ||
-        effectivePermEval.restrictedTopics.some((t) =>
-          ['commission_revenue_share', 'commercial_equity', 'unapproved_guarantee', 'legal_contractual_commitment'].includes(t)
-        ));
+    const replySubject = inbound.subject.toLowerCase().startsWith('re:')
+      ? inbound.subject
+      : `Re: ${inbound.subject}`;
 
-    if (shouldSendHoldingResponse && holdingText && holdingText.trim().length > 0) {
-      const formattedHoldingHtml = generateEmailReplyHtml({
-        leadName: lead && 'clientName' in lead ? (lead.clientName as string) : 'Valued Client',
-        replyText: holdingText,
-        readyForBrief: false,
-      });
+    const referencesHeader = inbound.references
+      ? `${inbound.references} ${inbound.messageId}`
+      : inbound.messageId;
 
-      if (typeof activeProvider.sendMessage === 'function') {
-        holdingSendResult = await activeProvider.sendMessage({
-          to: inbound.sender,
-          from: companySenderAddress,
-          subject: replySubject,
-          text: holdingText,
-          html: formattedHoldingHtml,
-          inReplyTo: inbound.messageId,
-          references: referencesHeader,
-          metadata: {
-            leadId: lead.id,
-            companyId,
-            incomingGmailMessageId: gmailMsgId,
-            ...(gmailThreadId ? { gmailThreadId } : {}),
-            isHoldingResponse: 'true',
-          },
-        });
-      } else if (
-        'sendEmail' in activeProvider &&
-        typeof (activeProvider as unknown as { sendEmail: (...args: unknown[]) => Promise<{ success: boolean; providerMessageId?: string; error?: string }> }).sendEmail === 'function'
-      ) {
-        holdingSendResult = await (
-          activeProvider as unknown as {
-            sendEmail: (
-              to: string,
-              subject: string,
-              text: string,
-              options: Record<string, unknown>
-            ) => Promise<{ success: boolean; providerMessageId?: string; error?: string }>;
-          }
-        ).sendEmail(
-          inbound.sender,
-          replySubject,
-          holdingText,
-          {
-            from: companySenderAddress,
-            html: formattedHoldingHtml,
-            inReplyTo: inbound.messageId,
-            references: referencesHeader,
-            metadata: {
-              leadId: lead.id,
-              companyId,
-              incomingGmailMessageId: gmailMsgId,
-              ...(gmailThreadId ? { gmailThreadId } : {}),
-              isHoldingResponse: 'true',
-            },
-          }
-        );
-      }
-    }
-
-    // Create approval queue item preserving 3 variations and metadata
-    const overridesList: string[] = [];
-    if (discoveryResult.structuredContext?.facts) {
-      for (const [key, val] of Object.entries(discoveryResult.structuredContext.facts)) {
-        if (val) overridesList.push(`${key}: ${val}`);
-      }
-    }
-
-    const approvalItem = await createApprovalItem({
-      companyId,
-      leadId: lead.id,
-      gmailThreadId,
-      inboundMessageId: gmailMsgId,
-      customerName: lead && 'clientName' in lead ? (lead.clientName as string) : 'Valued Client',
-      customerEmail: inbound.sender,
-      customerCompanyName: (lead as { companyName?: string })?.companyName || undefined,
-      subject: inbound.subject,
-      latestCustomerMessage: inbound.text,
-      conversationHistory: threadContext?.priorMessages?.map((h) => ({
-        sender: (h.sender === 'client' ? 'client' : h.sender === 'system' ? 'system' : 'agent') as 'client' | 'agent' | 'system',
-        text: h.text,
-        createdAt: h.createdAt,
-      })) || [],
-      intent: classificationResult.intent || 'unknown',
-      riskLevel: effectivePermEval.riskLevel,
-      permissionDecision: effectivePermEval.decision,
-      restrictedTopics: effectivePermEval.restrictedTopics,
-      whyApprovalRequired: effectivePermEval.reasons,
-      currentTurnRequirements: discoveryResult.structuredContext?.currentTurnRequirements || [],
-      commercialTermsDetected: effectivePermEval.restrictedTopics || [],
-      updatedOverrides: overridesList,
-      customerHoldingResponse: shouldSendHoldingResponse ? holdingText : undefined,
-      holdingResponseSent: holdingSendResult.success,
-      holdingOutboundMessageId: holdingSendResult.providerMessageId,
-      baseDraft: discoveryResult.reply,
-      inReplyTo: inbound.messageId,
-      references: referencesHeader,
+    const formattedHtml = generateEmailReplyHtml({
+      leadName: lead && 'clientName' in lead ? (lead.clientName as string) : 'Valued Client',
+      replyText,
     });
 
-    // Holding response is an acknowledgment/holding message, NOT a billable customer response.
-    // The reserved quota credit is released so that:
-    // - Inbound customer email = 0 credits
-    // - Holding response = 0 credits
-    // - Approval queue creation = 0 credits
-    // Quota credit is only consumed (+1) when approveAndSendItem() successfully sends the final customer response.
-    await releaseEmailQuota(companyId, gmailMsgId, 'HELD_FOR_APPROVAL');
-    quotaSettled = true;
-
-    // Only add to completed cache if an actual outbound holding message was sent to the recipient.
-    // If holding response was NOT sent, keep completed cache clear so approveAndSendItem() can deliver the approved draft.
-    if (holdingSendResult.success) {
-      completedEmailMessageIds.add(gmailMsgId);
-      completedEmailMessageIds.add(rawMsgId);
+    let sendResult: { success: boolean; providerMessageId?: string; error?: string };
+    try {
+      sendResult = await activeProvider.sendMessage({
+        to: inbound.sender,
+        from: companySenderAddress,
+        subject: replySubject,
+        text: replyText,
+        html: formattedHtml,
+        inReplyTo: inbound.messageId,
+        references: referencesHeader,
+        metadata: {
+          leadId: lead.id,
+          companyId,
+          incomingGmailMessageId: gmailMsgId,
+          ...(gmailThreadId ? { gmailThreadId } : {}),
+        },
+      });
+    } catch (sendErr) {
+      console.warn('[Email Automation] sendMessage threw error/timeout; checking thread evidence:', (sendErr as Error).message);
+      sendResult = {
+        success: false,
+        error: (sendErr as Error).message || 'SEND_EXCEPTION',
+      };
     }
+
+    if (!sendResult.success) {
+      let verifiedOutboundSent = false;
+      if (activeProvider?.hasOutboundReply && gmailThreadId) {
+        try {
+          verifiedOutboundSent = await activeProvider.hasOutboundReply(gmailThreadId, gmailMsgId);
+        } catch (checkErr) {
+          console.warn('[Email Automation] Failed checking outbound reply on thread:', checkErr);
+        }
+      }
+
+      if (verifiedOutboundSent) {
+        console.log(`[Email Automation] Reconciled uncertain send via Gmail thread evidence for ${gmailMsgId}`);
+        sendResult = {
+          success: true,
+          providerMessageId: 'reconciled_from_thread',
+        };
+      }
+    }
+
+    if (!sendResult.success) {
+      fsm.fail(sendResult.error || 'Failed to send outbound email reply');
+      await releaseEmailQuota(companyId, gmailMsgId, sendResult.error || 'SEND_FAILED');
+      quotaSettled = true;
+      await releaseEmailMessageLease(companyId, gmailMsgId, lease.leaseToken);
+      removeEmailIdFromMemory(gmailMsgId);
+      removeEmailIdFromMemory(rawMsgId);
+      logEmailAutomationEvent({
+        gmailMessageId: gmailMsgId,
+        threadId: gmailThreadId,
+        sender: inbound.sender,
+        subject: inbound.subject,
+        classification: classificationType,
+        confidence: classificationResult.confidence,
+        reason: classificationResult.reason,
+        processingStatus: 'error',
+        aiCalled: usedAiPolish,
+        quotaReserved: true,
+        replySent: false,
+        error: sendResult.error || 'Failed to send outbound email reply',
+      });
+      logEmailBatchStatus({
+        message: gmailMsgId,
+        thread: gmailThreadId,
+        classification: classificationType,
+        quota: 'released',
+        ai: usedAiPolish ? 'success' : 'skipped',
+        send: 'failed',
+        final: 'FAILED_TO_SEND',
+      });
+      return {
+        success: false,
+        status: 'error',
+        errorCategory: 'EMAIL_SEND_FAILED',
+        errorMessage: sendResult.error,
+        leadId: lead.id,
+        companyId,
+        classification: classificationType,
+        category: classificationCategory,
+        intent: classificationResult.intent,
+        classificationDetails: classificationResult,
+        sendResult,
+        replySent: false,
+      };
+    }
+
+    // -------------------------------------------------------------------------
+    // 13. POST-SEND SUCCESS: COMMIT QUOTA, MARK READ & SAVE CONVERSATION REPLY
+    // -------------------------------------------------------------------------
+    try {
+      await commitEmailQuota(companyId, gmailMsgId, {
+        leadId: lead.id,
+        outboundMessageId: sendResult.providerMessageId,
+      });
+      quotaSettled = true;
+    } catch (commitErr) {
+      console.error('[Email Automation] Failed to commit quota credit:', commitErr);
+    }
+
+    completedEmailMessageIds.add(gmailMsgId);
+    completedEmailMessageIds.add(rawMsgId);
     inFlightEmailMessageIds.delete(gmailMsgId);
     inFlightEmailMessageIds.delete(rawMsgId);
     await recordEmailMessageStatusInConnection(companyId, gmailMsgId, 'processed', { sender: inbound.sender });
+    fsm.transitionTo('SENT', 'Outbound email reply delivered via provider.');
 
-    console.log('[DIAGNOSTIC_DATA_FLOW]', JSON.stringify({
-      flowStage: 'APPROVAL_QUEUED',
-      gmailMessageId: gmailMsgId,
-      gmailThreadId: gmailThreadId || null,
-      companyId,
-      subject: inbound.subject,
-      parsedBodySnippet: inbound.text.substring(0, 120),
-      extractedRequirements: {
-        projectType: discoveryResult.extractedRequirements?.projectType,
-        budget: discoveryResult.extractedRequirements?.budget,
-        timeline: discoveryResult.extractedRequirements?.timeline,
-        features: discoveryResult.extractedRequirements?.features || [],
-      },
-      aiModelInput: {
-        intent: classificationResult.intent,
-        subject: inbound.subject,
-        historyCount: threadContext?.priorMessages?.length || 0,
-      },
-      aiModelOutputSnippet: discoveryResult.reply.substring(0, 140),
-      persistedDraftSnippet: approvalItem.currentDraft.substring(0, 140),
-      approvalQueueItemId: approvalItem.id,
-      approvalRequired: true,
-      holdingResponseSent: holdingSendResult.success,
-      outboundSent: false,
-    }));
-
-    logEmailAutomationEvent({
-      gmailMessageId: gmailMsgId,
-      threadId: gmailThreadId,
-      sender: inbound.sender,
-      subject: inbound.subject,
-      classification: classificationType,
-      intent: classificationResult.intent,
-      confidence: classificationResult.confidence,
-      reason: 'Approval required: ' + (effectivePermEval?.reasons?.join('; ') || 'Draft requires human review before dispatch.'),
-      processingStatus: 'needs_approval',
-      aiCalled: true,
-      quotaReserved: false,
-      replySent: holdingSendResult.success,
-    });
-
-    logEmailBatchStatus({
-      message: gmailMsgId,
-      thread: gmailThreadId,
-      classification: classificationType,
-      quota: 'released',
-      ai: 'success',
-      send: holdingSendResult.success ? 'success' : 'skipped',
-      final: holdingSendResult.success ? 'PROCESSED_AND_REPLIED' : 'SKIPPED',
-    });
-
-    return {
-      success: true,
-      status: 'processed',
-      approvalRequired: true,
-      approvalItem,
-      leadId: lead.id,
-      companyId,
-      classification: classificationType,
-      category: classificationCategory,
-      intent: classificationResult.intent,
-      classificationDetails: classificationResult,
-      briefCreated: discoveryResult.briefCreated,
-      readyForBrief: discoveryResult.readyForBrief,
-      replySent: holdingSendResult.success,
-      holdingResponseSent: holdingSendResult.success,
-      holdingOutboundMessageId: holdingSendResult.providerMessageId,
-      aiResult: discoveryResult,
-    };
-  }
-
-  let sendResult: { success: boolean; providerMessageId?: string; error?: string };
-  try {
-    sendResult = await activeProvider.sendMessage({
-      to: inbound.sender,
-      from: companySenderAddress,
-      subject: replySubject,
-      text: discoveryResult.reply,
-      html: formattedHtml,
-      inReplyTo: inbound.messageId,
-      references: referencesHeader,
-      metadata: {
-        leadId: lead.id,
-        companyId,
-        agentMessageId: discoveryResult.agentMessageRecord.id,
-        incomingGmailMessageId: gmailMsgId,
-        ...(gmailThreadId ? { gmailThreadId } : {}),
-      },
-    });
-  } catch (sendErr) {
-    console.warn('[Email Automation] sendMessage threw error/timeout; checking thread evidence:', (sendErr as Error).message);
-    sendResult = {
-      success: false,
-      error: (sendErr as Error).message || 'SEND_EXCEPTION',
-    };
-  }
-
-  // -------------------------------------------------------------------------
-  // 12. OUTBOUND SEND ERROR HANDLING (Must remain retryable)
-  // -------------------------------------------------------------------------
-  if (!sendResult.success) {
-    // UNCERTAIN OUTBOUND SEND RECONCILIATION:
-    // If Gmail send failed with a timeout or network error, verify with Gmail thread evidence
-    // before assuming failure, to prevent duplicate sends on retries.
-    let verifiedOutboundSent = false;
-    if (activeProvider?.hasOutboundReply && gmailThreadId) {
-      try {
-        verifiedOutboundSent = await activeProvider.hasOutboundReply(gmailThreadId, gmailMsgId);
-      } catch (checkErr) {
-        console.warn('[Email Automation] Failed to check outbound reply on thread for uncertain send:', checkErr);
-      }
+    if (activeProvider.markAsRead && gmailMsgId) {
+      await activeProvider.markAsRead(gmailMsgId).catch(() => {});
     }
 
-    if (verifiedOutboundSent) {
-      console.log(`[Email Automation] Reconciled uncertain send: Gmail thread evidence confirms message was sent for ${gmailMsgId}`);
-      sendResult = {
-        success: true,
-        providerMessageId: 'reconciled_from_thread',
-      };
-    }
-  }
-
-  // -------------------------------------------------------------------------
-  // 12. OUTBOUND SEND ERROR HANDLING (Must remain retryable)
-  // -------------------------------------------------------------------------
-  if (!sendResult.success) {
-    // Send definitively failed: release reservation so 0 credits are consumed!
-    await releaseEmailQuota(companyId, gmailMsgId, sendResult.error || 'SEND_FAILED');
-    quotaSettled = true;
-
-    // Release in-flight lease so the message can be retried safely
-    await releaseEmailMessageLease(companyId, gmailMsgId, lease.leaseToken);
-    removeEmailIdFromMemory(gmailMsgId);
-    removeEmailIdFromMemory(rawMsgId);
-    logEmailAutomationEvent({
-      gmailMessageId: gmailMsgId,
-      threadId: gmailThreadId,
-      sender: inbound.sender,
-      subject: inbound.subject,
-      classification: classificationType,
-      confidence: classificationResult.confidence,
-      reason: classificationResult.reason,
-      processingStatus: 'error',
-      aiCalled: true,
-      quotaReserved: true,
-      replySent: false,
-      error: sendResult.error || 'Failed to send outbound email reply',
-    });
-    logEmailBatchStatus({
-      message: gmailMsgId,
-      thread: gmailThreadId,
-      classification: classificationType,
-      quota: 'released',
-      ai: 'success',
-      send: 'failed',
-      final: 'FAILED_TO_SEND',
-    });
-    return {
-      success: false,
-      status: 'error',
-      errorCategory: 'EMAIL_SEND_FAILED',
-      errorMessage: sendResult.error,
-      leadId: lead.id,
-      companyId,
-      classification: classificationType,
-      category: classificationCategory,
-      intent: classificationResult.intent,
-      classificationDetails: classificationResult,
-      briefCreated: discoveryResult.briefCreated,
-      readyForBrief: discoveryResult.readyForBrief,
-      sendResult,
-      aiResult: discoveryResult,
-    };
-  }
-
-  // -------------------------------------------------------------------------
-  // 13. POST-SEND SUCCESS: COMMIT QUOTA, MARK READ & RECORD OUTBOUND SNAPSHOT
-  // -------------------------------------------------------------------------
-  // Commit credit reservation into 1 used credit
-  try {
-    await commitEmailQuota(companyId, gmailMsgId, {
-      leadId: lead.id,
-      outboundMessageId: sendResult.providerMessageId,
-    });
-    quotaSettled = true;
-  } catch (commitErr) {
-    console.error('[Email Automation] Failed to commit quota credit:', commitErr);
-  }
-
-  // Mark completed in memory
-  completedEmailMessageIds.add(gmailMsgId);
-  completedEmailMessageIds.add(rawMsgId);
-  inFlightEmailMessageIds.delete(gmailMsgId);
-  inFlightEmailMessageIds.delete(rawMsgId);
-  await recordEmailMessageStatusInConnection(companyId, gmailMsgId, 'processed', { sender: inbound.sender });
-
-  console.log('[DIAGNOSTIC_DATA_FLOW]', JSON.stringify({
-    flowStage: 'OUTBOUND_REPLY_SENT',
-    gmailMessageId: gmailMsgId,
-    gmailThreadId: gmailThreadId || null,
-    companyId,
-    subject: inbound.subject,
-    parsedBodySnippet: inbound.text.substring(0, 120),
-    extractedRequirements: {
-      projectType: discoveryResult.extractedRequirements?.projectType,
-      budget: discoveryResult.extractedRequirements?.budget,
-      timeline: discoveryResult.extractedRequirements?.timeline,
-      features: discoveryResult.extractedRequirements?.features || [],
-    },
-    aiModelInput: {
-      intent: classificationResult.intent,
-      subject: inbound.subject,
-      historyCount: threadContext?.priorMessages?.length || 0,
-    },
-    aiModelOutputSnippet: discoveryResult.reply.substring(0, 140),
-    persistedDraftSnippet: discoveryResult.reply.substring(0, 140),
-    approvalQueueItemId: null,
-    approvalRequired: false,
-    holdingResponseSent: false,
-    outboundSent: sendResult.success,
-    outboundMessageId: sendResult.providerMessageId,
-  }));
-
-  // Mark message as read in Gmail so Sync Inbox does not repeatedly process it
-  if (activeProvider.markAsRead && gmailMsgId) {
+    // Save outgoing FillFlow reply in Neon PostgreSQL (deduplicated)
+    let savedAgentMsg: { id: string; text: string; createdAt: Date; extractedDataSnapshot?: Record<string, unknown> } | undefined;
     try {
-      await activeProvider.markAsRead(gmailMsgId);
-    } catch (readErr) {
-      console.warn(`[Email Automation] Failed to mark message ${gmailMsgId} as read:`, readErr);
-    }
-  }
-
-  // Update ChatMessage snapshot with outbound provider message ID and thread data
-  if (
-    sendResult.providerMessageId &&
-    discoveryResult.agentMessageRecord?.id &&
-    !discoveryResult.agentMessageRecord.id.startsWith('no-reply-')
-  ) {
-    try {
-      const existingSnapshot =
-        discoveryResult.agentMessageRecord?.extractedDataSnapshot ||
-        (discoveryResult.extractedRequirements as unknown as Record<string, unknown>) ||
-        {};
-
-      await prisma.chatMessage.update({
-        where: { id: discoveryResult.agentMessageRecord.id },
-        data: {
-          extractedDataSnapshot: {
-            ...existingSnapshot,
-            outboundMessageId: sendResult.providerMessageId,
-            inReplyToGmailMessageId: gmailMsgId,
-            gmailMessageId: gmailMsgId,
-            channel: 'email',
-            status: 'processed',
-            provider: connection.provider || 'google',
-            classification: classificationType,
-            intent: classificationResult.intent,
-            confidence: classificationResult.confidence,
-            classificationReason: classificationResult.reason,
-            classifiedAt: new Date().toISOString(),
-            replySent: true,
-            ...(gmailThreadId ? { gmailThreadId } : {}),
-          } as unknown as Prisma.InputJsonValue,
+      const existingAgentMsg = await prisma.chatMessage.findFirst({
+        where: {
+          leadId: lead.id,
+          sender: MessageSender.agent,
+          extractedDataSnapshot: { path: ['inReplyToGmailMessageId'], equals: gmailMsgId },
         },
+        select: { id: true, text: true, createdAt: true },
       });
-    } catch (snapshotErr) {
-      console.error('[Email Automation] Failed to update agent message snapshot:', snapshotErr);
+
+      if (!existingAgentMsg) {
+        const snapshotObj = {
+          channel: 'email',
+          provider: connection.provider || 'google',
+          status: 'replied',
+          replySent: true,
+          gmailMessageId: gmailMsgId,
+          inReplyToGmailMessageId: gmailMsgId,
+          outboundMessageId: sendResult.providerMessageId || null,
+          gmailThreadId: gmailThreadId || null,
+          subject: replySubject,
+          classification: classificationType,
+          intent: priorityIntentInfo?.resolvedIntent || classificationResult.intent,
+          templateType,
+          matchedKnowledgeIds,
+          sentAt: new Date().toISOString(),
+        };
+        const created = await createChatMessage(
+          {
+            leadId: lead.id,
+            sender: MessageSender.agent,
+            text: replyText,
+            extractedDataSnapshot: snapshotObj as unknown as Prisma.InputJsonValue,
+          },
+          companyId
+        );
+        savedAgentMsg = {
+          id: created.id,
+          text: created.text,
+          createdAt: created.createdAt,
+          extractedDataSnapshot: snapshotObj,
+        };
+      }
+    } catch (msgSaveErr) {
+      console.error('[Email Automation] Failed to store outgoing reply message:', msgSaveErr);
     }
 
-    // Persist processed ID in AutomationConnection metadata for additional tenant-scoped idempotency
+    // Persist terminal 'replied' idempotency in AutomationConnection metadata
     try {
-      const currentMeta = (connection.metadata as Record<string, unknown>) || {};
+      const latestConn = await prisma.automationConnection.findUnique({ where: { id: connection.id } });
+      const currentMeta = ((latestConn?.metadata || connection.metadata) as Record<string, unknown>) || {};
       const processedEmailIds = (currentMeta.processedEmailIds as Record<string, unknown>) || {};
       processedEmailIds[gmailMsgId] = {
-        status: 'processed',
+        status: 'replied',
         classification: classificationType,
         intent: classificationResult.intent,
         confidence: classificationResult.confidence,
@@ -2382,67 +2336,109 @@ export async function processInboundEmail(
         outboundMessageId: sendResult.providerMessageId,
         replySent: true,
       };
-
       await prisma.automationConnection.update({
         where: { id: connection.id },
         data: {
-          metadata: {
-            ...currentMeta,
-            processedEmailIds,
-          } as unknown as Prisma.InputJsonValue,
+          metadata: { ...currentMeta, processedEmailIds } as unknown as Prisma.InputJsonValue,
         },
       });
     } catch (metaErr) {
       console.warn('[Email Automation] Non-critical metadata update failed:', metaErr);
     }
-  }
 
-  logEmailAutomationEvent({
-    gmailMessageId: gmailMsgId,
-    threadId: gmailThreadId,
-    sender: inbound.sender,
-    subject: inbound.subject,
-    classification: classificationType,
-    intent: classificationResult.intent,
-    confidence: classificationResult.confidence,
-    reason: classificationResult.reason,
-    processingStatus: 'processed',
-    aiCalled: true,
-    quotaReserved: true,
-    replySent: true,
-    outboundMessageId: sendResult.providerMessageId,
-  });
+    logEmailAutomationEvent({
+      gmailMessageId: gmailMsgId,
+      threadId: gmailThreadId,
+      sender: inbound.sender,
+      subject: inbound.subject,
+      classification: classificationType,
+      intent: classificationResult.intent,
+      confidence: classificationResult.confidence,
+      reason: classificationResult.reason,
+      processingStatus: 'processed',
+      aiCalled: usedAiPolish,
+      quotaReserved: true,
+      replySent: true,
+      holdingResponseSent: false,
+      outboundMessageId: sendResult.providerMessageId,
+    });
 
-  logEmailBatchStatus({
-    message: gmailMsgId,
-    thread: gmailThreadId,
-    classification: classificationType,
-    quota: 'committed',
-    ai: 'success',
-    send: 'success',
-    final: 'PROCESSED_AND_REPLIED',
-  });
+    logEmailBatchStatus({
+      message: gmailMsgId,
+      thread: gmailThreadId,
+      classification: classificationType,
+      quota: 'committed',
+      ai: usedAiPolish ? 'success' : 'skipped',
+      send: 'success',
+      final: 'PROCESSED_AND_REPLIED',
+    });
 
-  return {
-    success: true,
-    status: 'processed',
-    classification: classificationType,
-    category: classificationCategory,
-    intent: classificationResult.intent,
-    classificationDetails: classificationResult,
-    leadId: lead.id,
-    companyId,
-    briefCreated: discoveryResult.briefCreated,
-    readyForBrief: discoveryResult.readyForBrief,
-    sendResult,
-    aiResult: discoveryResult,
-    replySent: Boolean(sendResult?.success),
-  };
+    const compatAiResult: ProcessDiscoveryMessageResult = {
+      reply: replyText,
+      extractedRequirements: {
+        clientName: lead.clientName || '',
+        companyName: companyContext.name,
+        email: cleanSenderEmail,
+        phone: '',
+        projectType: priorityIntentInfo?.resolvedIntent || 'Email Inquiry',
+        objective: inbound.subject || '',
+        targetAudience: '',
+        features: [],
+        techStack: [],
+        budget: '',
+        timeline: '',
+        integrations: [],
+        securityRequirements: [],
+        constraints: [],
+        missingFields: [],
+        qualificationScore: 0,
+        readyForBrief: false,
+      },
+      leadId: lead.id,
+      readyForBrief: false,
+      briefCreated: false,
+      conversationState: 'ANSWER_ONLY',
+      requiresReply: true,
+      agentMessageRecord: savedAgentMsg
+        ? {
+            id: savedAgentMsg.id,
+            text: savedAgentMsg.text,
+            options: [],
+            createdAt: savedAgentMsg.createdAt,
+            extractedDataSnapshot: savedAgentMsg.extractedDataSnapshot,
+          }
+        : {
+            id: `reply-${gmailMsgId}`,
+            text: replyText,
+            options: [],
+            createdAt: new Date(),
+          },
+    };
+
+    return {
+      success: true,
+      status: 'processed',
+      classification: classificationType,
+      category: classificationCategory,
+      intent: classificationResult.intent,
+      classificationDetails: classificationResult,
+      leadId: lead.id,
+      companyId,
+      briefCreated: false,
+      readyForBrief: false,
+      sendResult,
+      aiResult: compatAiResult,
+      replySent: Boolean(sendResult?.success),
+      holdingResponseSent: false,
+    };
 } catch (procErr) {
   if (quotaReserved && !quotaSettled) {
     await releaseEmailQuota(companyId, gmailMsgId, `UNHANDLED_EXCEPTION: ${(procErr as Error).message}`).catch(() => {});
     quotaSettled = true;
   }
+  await releaseEmailMessageLease(companyId, gmailMsgId, lease?.leaseToken).catch(() => {});
+  removeEmailIdFromMemory(gmailMsgId);
+  removeEmailIdFromMemory(rawMsgId);
   logEmailBatchStatus({
     message: gmailMsgId,
     thread: gmailThreadId,
@@ -2497,3 +2493,445 @@ function escapeHtml(text: string): string {
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#039;');
 }
+
+
+export async function getSkippedEmails(
+  companyId: string,
+  options: {
+    page?: number;
+    limit?: number;
+    filter?: 'ALL' | 'NEWSLETTER' | 'SPAM' | 'IRRELEVANT' | 'NEEDS_REVIEW';
+    search?: string;
+  } = {}
+): Promise<{
+  items: SkippedMessageItem[];
+  total: number;
+  page: number;
+  limit: number;
+  totalPages: number;
+  counts: {
+    all: number;
+    newsletter: number;
+    spam: number;
+    irrelevant: number;
+    needsReview: number;
+  };
+}> {
+  const connection = await getAutomationConnection(companyId, 'email');
+  if (!connection) {
+    return {
+      items: [],
+      total: 0,
+      page: 1,
+      limit: options.limit || 20,
+      totalPages: 0,
+      counts: { all: 0, newsletter: 0, spam: 0, irrelevant: 0, needsReview: 0 },
+    };
+  }
+
+  const meta = (connection.metadata as Record<string, unknown>) || {};
+  const metaSkipped = Array.isArray(meta.skippedMessages)
+    ? (meta.skippedMessages as SkippedMessageItem[])
+    : [];
+
+  let dbSkippedRows: Array<{
+    id: string;
+    providerMessageId: string;
+    threadId: string | null;
+    fromEmail: string;
+    fromName: string | null;
+    recipient: string | null;
+    subject: string;
+    snippet: string | null;
+    text: string | null;
+    classification: string;
+    skipReason: string;
+    confidence: number | null;
+    status: string;
+    allowlisted: boolean;
+    receivedAt: Date;
+  }> = [];
+
+  try {
+    dbSkippedRows = await prisma.skippedEmailMessage.findMany({
+      where: { companyId },
+      orderBy: { receivedAt: 'desc' },
+      take: 250,
+    });
+  } catch {
+    dbSkippedRows = [];
+  }
+
+  const byMsgId = new Map<string, SkippedMessageItem>();
+  for (const row of dbSkippedRows) {
+    const cls = (row.classification || 'PROMOTIONAL').toUpperCase();
+    // Strict rule: Skipped Messages must contain only genuine advertisements (or explicitly marked-relevant history)
+    if (cls !== 'PROMOTIONAL' && cls !== 'SPAM' && row.status !== 'marked_relevant' && row.status !== 'reprocessed') {
+      continue;
+    }
+    byMsgId.set(row.providerMessageId, {
+      id: row.id,
+      messageId: row.providerMessageId,
+      threadId: row.threadId || undefined,
+      sender: row.fromEmail,
+      senderName: row.fromName || row.fromEmail,
+      recipient: row.recipient || undefined,
+      subject: row.subject,
+      snippet: row.snippet || undefined,
+      text: row.text || row.snippet || '',
+      receivedAt: row.receivedAt.toISOString(),
+      classification: cls as EmailClassificationType,
+      skipReason: row.skipReason,
+      confidence: row.confidence ?? undefined,
+      status: (row.status as SkippedMessageItem['status']) || 'skipped',
+      allowlisted: row.allowlisted,
+    });
+  }
+  for (const m of metaSkipped) {
+    const key = m.messageId || m.id;
+    const cls = String(m.classification || '').toUpperCase();
+    if (cls !== 'PROMOTIONAL' && cls !== 'SPAM' && m.status !== 'marked_relevant' && m.status !== 'reprocessed') {
+      continue;
+    }
+    if (!byMsgId.has(key)) {
+      byMsgId.set(key, m);
+    }
+  }
+
+  const allSkipped = Array.from(byMsgId.values()).sort(
+    (a, b) => new Date(b.receivedAt).getTime() - new Date(a.receivedAt).getTime()
+  );
+
+  // Compute breakdown counts
+  const counts = {
+    all: allSkipped.length,
+    newsletter: allSkipped.filter((m) => m.classification === 'NEWSLETTER').length,
+    spam: allSkipped.filter((m) => m.classification === 'SPAM').length,
+    irrelevant: allSkipped.filter((m) => m.classification === 'PROMOTIONAL').length,
+    needsReview: 0,
+  };
+
+  // Filter items
+  const filter = options.filter || 'ALL';
+  let filtered = allSkipped.filter((item) => {
+    if (filter === 'NEWSLETTER') return item.classification === 'NEWSLETTER';
+    if (filter === 'SPAM') return item.classification === 'SPAM';
+    if (filter === 'IRRELEVANT') return item.classification === 'IRRELEVANT' || item.classification === 'PROMOTIONAL' || item.classification === 'AUTOMATED';
+    if (filter === 'NEEDS_REVIEW') return item.status === 'needs_review' || item.classification === 'NEEDS_REVIEW';
+    return true;
+  });
+
+  // Search filter
+  const search = options.search?.trim().toLowerCase();
+  if (search) {
+    filtered = filtered.filter(
+      (m) =>
+        m.sender.toLowerCase().includes(search) ||
+        m.senderName.toLowerCase().includes(search) ||
+        m.subject.toLowerCase().includes(search) ||
+        m.snippet?.toLowerCase().includes(search) ||
+        m.text.toLowerCase().includes(search)
+    );
+  }
+
+  // Pagination
+  const page = Math.max(1, options.page || 1);
+  const limit = Math.max(1, Math.min(100, options.limit || 20));
+  const total = filtered.length;
+  const totalPages = Math.ceil(total / limit);
+  const startIndex = (page - 1) * limit;
+  const items = filtered.slice(startIndex, startIndex + limit);
+
+  return {
+    items,
+    total,
+    page,
+    limit,
+    totalPages,
+    counts,
+  };
+}
+
+/**
+ * Marks a skipped or needs-review email as relevant, storing a forced classification override.
+ */
+export async function markSkippedEmailRelevant(
+  companyId: string,
+  messageId: string
+): Promise<SkippedMessageItem | null> {
+  const connection = await getAutomationConnection(companyId, 'email');
+  if (!connection) {
+    throw new Error('Email connection not configured for company');
+  }
+
+  const meta = (connection.metadata as Record<string, unknown>) || {};
+  const skippedMessages = (Array.isArray(meta.skippedMessages) ? (meta.skippedMessages as SkippedMessageItem[]) : []);
+  const targetIndex = skippedMessages.findIndex((m) => m.messageId === messageId || m.id === messageId);
+
+  if (targetIndex === -1) {
+    return null;
+  }
+
+  const prevItem = skippedMessages[targetIndex];
+  const updatedItem: SkippedMessageItem = {
+    ...prevItem,
+    status: 'marked_relevant',
+    classification: 'CUSTOMER_INQUIRY',
+  };
+
+  skippedMessages[targetIndex] = updatedItem;
+
+  const forcedClassifications = (meta.forcedClassifications as Record<string, string>) || {};
+  forcedClassifications[messageId] = 'CUSTOMER_INQUIRY';
+  if (prevItem.messageId) {
+    forcedClassifications[prevItem.messageId] = 'CUSTOMER_INQUIRY';
+  }
+
+  // Clear in-memory deduplication caches so pipeline can reprocess
+  removeEmailIdFromMemory(messageId);
+  if (prevItem.messageId) {
+    removeEmailIdFromMemory(prevItem.messageId);
+  }
+  completedEmailMessageIds.delete(messageId);
+  if (prevItem.messageId) {
+    completedEmailMessageIds.delete(prevItem.messageId);
+  }
+
+  // Clear processedEmailIds entry so isMessageAlreadyProcessed does not reject as skipped_irrelevant
+  const processedEmailIds = (meta.processedEmailIds as Record<string, unknown>) || {};
+  delete processedEmailIds[messageId];
+  if (prevItem.messageId) {
+    delete processedEmailIds[prevItem.messageId];
+  }
+
+  await prisma.automationConnection.update({
+    where: { id: connection.id },
+    data: {
+      metadata: {
+        ...meta,
+        processedEmailIds,
+        skippedMessages,
+        forcedClassifications,
+      } as unknown as Prisma.InputJsonValue,
+    },
+  });
+
+  try {
+    const idsToUpdate = [messageId, prevItem.messageId].filter(Boolean) as string[];
+    await prisma.skippedEmailMessage.updateMany({
+      where: {
+        companyId,
+        providerMessageId: { in: idsToUpdate },
+      },
+      data: {
+        status: 'marked_relevant',
+        classification: 'CUSTOMER_INQUIRY',
+      },
+    });
+  } catch {
+    // Non-critical
+  }
+
+  await prisma.automationQuotaAuditLog.create({
+    data: {
+      companyId,
+      automationType: 'email',
+      action: 'EMAIL_MARKED_RELEVANT',
+      details: {
+        messageId,
+        sender: updatedItem.sender,
+        subject: updatedItem.subject,
+        previousClassification: prevItem.classification,
+        newClassification: 'CUSTOMER_INQUIRY',
+      },
+    },
+  }).catch(() => {});
+
+  return updatedItem;
+}
+
+/**
+ * Adds an email address to the company's allowlisted senders list.
+ */
+export async function allowlistSender(
+  companyId: string,
+  senderEmail: string
+): Promise<string[]> {
+  const connection = await getAutomationConnection(companyId, 'email');
+  if (!connection) {
+    throw new Error('Email connection not configured for company');
+  }
+
+  const cleanEmail = extractEmailAddress(senderEmail);
+  if (!cleanEmail) {
+    throw new Error('Invalid sender email address provided');
+  }
+
+  const meta = (connection.metadata as Record<string, unknown>) || {};
+  const currentList = Array.isArray(meta.allowlistedSenders)
+    ? (meta.allowlistedSenders as string[]).map((e) => extractEmailAddress(e))
+    : [];
+
+  const updatedList = Array.from(new Set([...currentList, cleanEmail]));
+
+  // Also update existing skipped messages from this sender to reflect allowlisted: true
+  const skippedMessages = (Array.isArray(meta.skippedMessages) ? (meta.skippedMessages as SkippedMessageItem[]) : []);
+  const updatedSkipped = skippedMessages.map((m) => {
+    if (extractEmailAddress(m.sender) === cleanEmail) {
+      return { ...m, allowlisted: true };
+    }
+    return m;
+  });
+
+  await prisma.automationConnection.update({
+    where: { id: connection.id },
+    data: {
+      metadata: {
+        ...meta,
+        allowlistedSenders: updatedList,
+        skippedMessages: updatedSkipped,
+      } as unknown as Prisma.InputJsonValue,
+    },
+  });
+
+  await prisma.automationQuotaAuditLog.create({
+    data: {
+      companyId,
+      automationType: 'email',
+      action: 'EMAIL_SENDER_ALLOWLISTED',
+      details: {
+        sender: cleanEmail,
+        totalAllowlisted: updatedList.length,
+      },
+    },
+  }).catch(() => {});
+
+  return updatedList;
+}
+
+/**
+ * Reprocesses a previously skipped or needs-review email through the complete FillFlow inbound pipeline.
+ * Guarantees permission checks, quota compliance, and deduplication safety.
+ */
+export async function reprocessSkippedEmail(
+  companyId: string,
+  messageId: string,
+  customProvider?: EmailProvider
+): Promise<ProcessInboundEmailResult> {
+  // 1. Verify company has approved active automation permissions
+  const access = await requireAutomationAccess(companyId, 'email');
+  if (!access.allowed) {
+    return {
+      success: false,
+      status: 'automation_disabled',
+      errorMessage: access.message || 'Email automation not enabled',
+      companyId,
+    };
+  }
+
+  // 2. Fetch connection and retrieve skipped message
+  const connection = await getAutomationConnection(companyId, 'email');
+  if (!connection) {
+    return {
+      success: false,
+      status: 'connection_not_configured',
+      errorMessage: 'Email connection not found',
+      companyId,
+    };
+  }
+
+  const meta = (connection.metadata as Record<string, unknown>) || {};
+  const skippedMessages = (Array.isArray(meta.skippedMessages) ? (meta.skippedMessages as SkippedMessageItem[]) : []);
+  const targetIndex = skippedMessages.findIndex((m) => m.messageId === messageId || m.id === messageId);
+
+  if (targetIndex === -1) {
+    return {
+      success: false,
+      status: 'error',
+      errorMessage: `Skipped message with ID '${messageId}' not found`,
+      companyId,
+    };
+  }
+
+  const targetMessage = skippedMessages[targetIndex];
+
+  // 3. Clear memory caches so deduplication doesn't reject reprocessing
+  removeEmailIdFromMemory(targetMessage.messageId);
+  removeEmailIdFromMemory(messageId);
+
+  // 4. Clean processedEmailIds in metadata if present
+  const processedEmailIds = (meta.processedEmailIds as Record<string, unknown>) || {};
+  delete processedEmailIds[targetMessage.messageId];
+  delete processedEmailIds[messageId];
+
+  // 5. Construct ParsedInboundEmail
+  const inbound: ParsedInboundEmail = {
+    messageId: targetMessage.messageId,
+    sender: targetMessage.sender,
+    senderName: targetMessage.senderName,
+    recipient: targetMessage.recipient || '',
+    subject: targetMessage.subject,
+    text: targetMessage.text,
+    timestamp: targetMessage.receivedAt ? new Date(targetMessage.receivedAt).getTime() : Date.now(),
+    rawHeaders: targetMessage.headers || {},
+    metadata: {
+      gmailThreadId: targetMessage.threadId,
+      snippet: targetMessage.snippet,
+      forcedClassification: 'CUSTOMER_INQUIRY',
+      isReprocessing: true,
+      companyId,
+    },
+  };
+
+  // 6. Execute pipeline with company provider
+  let provider = customProvider;
+  if (!provider) {
+    try {
+      provider = await getEmailProviderForCompany(companyId);
+    } catch (providerErr) {
+      console.warn(`[reprocessSkippedEmail] No active email provider found for company ${companyId}:`, providerErr);
+    }
+  }
+  const result = await processInboundEmail(inbound, provider || undefined);
+
+  // 7. Update status in skipped messages metadata
+  const updatedItem: SkippedMessageItem = {
+    ...targetMessage,
+    status: 'reprocessed',
+    reprocessedAt: new Date().toISOString(),
+    reprocessedResult: result.status,
+  };
+  skippedMessages[targetIndex] = updatedItem;
+
+  await prisma.automationConnection.update({
+    where: { id: connection.id },
+    data: {
+      metadata: {
+        ...meta,
+        processedEmailIds,
+        skippedMessages,
+      } as unknown as Prisma.InputJsonValue,
+    },
+  });
+
+  // 8. Audit log the reprocess attempt
+  await prisma.automationQuotaAuditLog.create({
+    data: {
+      companyId,
+      automationType: 'email',
+      action: 'EMAIL_REPROCESSED',
+      details: {
+        messageId: targetMessage.messageId,
+        sender: targetMessage.sender,
+        subject: targetMessage.subject,
+        resultStatus: result.status,
+        success: result.success,
+        replySent: Boolean(result.replySent),
+        leadId: result.leadId || null,
+      },
+    },
+  }).catch(() => {});
+
+  return result;
+}
+

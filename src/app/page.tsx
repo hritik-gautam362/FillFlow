@@ -8,7 +8,7 @@ import { CTASection } from '@/components/landing/CTASection';
 
 export default function Home() {
   return (
-    <div className="min-h-screen flex flex-col bg-slate-950 text-slate-100 selection:bg-indigo-500 selection:text-white">
+    <div className="min-h-screen flex flex-col bg-[#060913] text-slate-100 selection:bg-purple-500 selection:text-white ambient-bg relative overflow-x-clip">
       <Navbar />
       <main className="flex-1">
         <Hero />

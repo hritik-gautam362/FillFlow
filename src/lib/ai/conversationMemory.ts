@@ -44,12 +44,12 @@ export function isValidTimelineValue(val: unknown): boolean {
   }
 
   // Must match recognizable duration or calendar target:
-  const hasDuration = /\b\d+\s*(?:–|-|\s*to\s*)?\s*\d*\s*(?:weeks?|months?|days?|business\s+days?|working\s+days?)\b/i.test(s);
+  const hasDuration = /\b(?:\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten|twelve)\s*(?:–|-|\s*to\s*)?\s*\d*\s*(?:weeks?|months?|days?|business\s+days?|working\s+days?)\b/i.test(s);
   const hasCalendarPeriod = /\b(?:january|february|march|april|may|june|july|august|september|october|november|december|q[1-4]|monday|tuesday|wednesday|thursday|friday)\b/i.test(s);
   const hasYear = /\b202[4-9]\b/.test(s);
   const hasTimePrefix = /\b(?:by|within|in|before|target|deadline|launch\s+by|complete\s+by)\b/i.test(s);
 
-  return hasDuration || hasCalendarPeriod || (hasTimePrefix && (hasYear || /\d+/.test(s)));
+  return hasDuration || hasCalendarPeriod || (hasTimePrefix && (hasYear || /\d+/.test(s) || /\b(?:a|an|one|two|three|four|five|six|seven|eight|nine|ten|twelve)\s+(?:weeks?|months?|days?|business\s+days?|working\s+days?)\b/i.test(s)));
 }
 
 export interface CustomerFacts {
@@ -190,7 +190,9 @@ export function buildStructuredConversationContext(params: {
     }
 
     // Project type
-    if (/\b(?:manag(?:e|ing)\s+orders?\s+and\s+deliveries?|order\s+and\s+delivery\s+management|delivery\s+automation|automate\s+(?:order|delivery|dispatch))\b/i.test(lower)) {
+    if (/\b(?:purchas(?:e|ing)|buy(?:ing)?|order(?:ing)?)\s+(?:one\s+of\s+your\s+)?products?\b/i.test(lower) || /\b(?:product\s+(?:details|catalog|catalogue|pricing|price|inquiry|availability|specifications|specs))\b/i.test(lower)) {
+      facts.projectType = 'product inquiry';
+    } else if (/\b(?:manag(?:e|ing)\s+orders?\s+and\s+deliveries?|order\s+and\s+delivery\s+management|delivery\s+automation|automate\s+(?:order|delivery|dispatch))\b/i.test(lower)) {
       facts.projectType = 'order and delivery management automation';
       facts.workflowGoal = 'manage orders and deliveries alone using AI automations';
       addFeature('order and delivery management automation');
@@ -207,7 +209,11 @@ export function buildStructuredConversationContext(params: {
       facts.projectType = portalMatch ? portalMatch[0].toLowerCase() : 'portal';
     } else if (/\b(?:portal|web\s+portal|admin\s+portal|dashboard)\b/i.test(lower)) {
       facts.projectType = 'portal';
-    } else if (/\b(?:website|web\s*site|landing\s*page)\b/i.test(lower)) {
+    } else if (
+      (/\b(?:build|develop|create|need|want|design|redesign|revamp|launch|make|looking\s+for|quote\s+for|cost\s+of|pricing\s+for)\s+(?:a\s+|an\s+|our\s+|new\s+|professional\s+|custom\s+)?(?:website|web\s*site|landing\s*page)\b/i.test(lower) ||
+       /\b(?:website|web\s*site|landing\s*page)\s+(?:development|design|redesign|revamp|build|creation|services?)\b/i.test(lower) ||
+       (/\b(?:website|web\s*site|landing\s*page)\b/i.test(lower) && !/(?:on|from|at|see|check|listed\s+on|found\s+on|browse|visiting|browsing|visit)\s+(?:the\s+|your\s+)?(?:website|web\s*site)\b/i.test(lower)))
+    ) {
       facts.projectType = facts.businessType ? `website for ${facts.businessType}` : 'professional website';
     } else if (/\b(?:mobile\s*app|ios\s*app|android\s*app|app\s*development)\b/i.test(lower)) {
       facts.projectType = 'mobile application';
@@ -227,7 +233,7 @@ export function buildStructuredConversationContext(params: {
         /(?:\$|€|£|₹|Rs\.?|INR|USD)\s*[\d,]+(?:\.\d+)?|\b\d+(?:,\d+)*(?:\s*(?:k|thousand|lakh|crore))\b/i
       );
       if (budgetMatch) {
-        facts.budget = budgetMatch[0].trim();
+        facts.budget = budgetMatch[0].replace(/[,;.]+$/, '').trim();
       }
     }
 
@@ -235,7 +241,7 @@ export function buildStructuredConversationContext(params: {
     const MONTH_OR_DAY_REGEX_PART =
       '(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec|monday|tuesday|wednesday|thursday|friday|saturday|sunday)';
     const TIME_SPAN_PART =
-      '\\d+(?:\\s*(?:–|-|\\s*to\\s*)\\s*\\d+)?\\s*(?:weeks?|months?|days?|business\\s+days?|working\\s+days?)';
+      '(?:\\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten|twelve)(?:\\s*(?:–|-|\\s*to\\s*)\\s*\\d+)?\\s*(?:weeks?|months?|days?|business\\s+days?|working\\s+days?)';
 
     // 1. Explicit timeline label: e.g. "Timeline: 6–8 weeks", "Target launch: May 2026", "Deadline: Friday"
     const explicitTimelineMatch = sanitizedText.match(
@@ -254,9 +260,9 @@ export function buildStructuredConversationContext(params: {
     );
 
     if (explicitTimelineMatch && explicitTimelineMatch[1] && isValidTimelineValue(explicitTimelineMatch[1])) {
-      facts.timeline = explicitTimelineMatch[1].trim();
+      facts.timeline = explicitTimelineMatch[1].replace(/\s+/g, ' ').trim();
     } else if (timelineUpdate && timelineUpdate[1] && isValidTimelineValue(timelineUpdate[1])) {
-      facts.timeline = `by ${timelineUpdate[1].trim()}`;
+      facts.timeline = `by ${timelineUpdate[1].replace(/\s+/g, ' ').trim()}`;
     } else if (!facts.timeline) {
       const timelineMatch = sanitizedText.match(
         new RegExp(
@@ -265,7 +271,7 @@ export function buildStructuredConversationContext(params: {
         )
       );
       if (timelineMatch && isValidTimelineValue(timelineMatch[0])) {
-        facts.timeline = timelineMatch[0].trim();
+        facts.timeline = timelineMatch[0].replace(/\s+/g, ' ').trim();
       }
     }
 
@@ -441,12 +447,13 @@ export function buildStructuredConversationContext(params: {
 
   // D. Explicit Customer Questions in Latest Message
   const latestCustomerQuestions: string[] = [];
-  const latestSentences = latestMessage.split(/(?<=[.?!])\s+/);
+  const latestSentences = latestMessage.split(/(?<=[.?!])\s+|\n+(?=\s*(?:\d+\.|[-•]))/);
   for (const s of latestSentences) {
-    const trimmed = s.trim();
+    const trimmed = s.replace(/^\s*\d+\.\s*/, '').trim();
+    if (!trimmed || /^\d+\.?$/.test(trimmed)) continue;
     if (
       trimmed.includes('?') ||
-      /\b(?:please\s+let\s+me\s+know|can\s+you\s+(?:confirm|tell\s+me)|could\s+you\s+(?:confirm|tell\s+me)|whether\s+you|would\s+that\s+change|how\s+this\s+impacts?|what\s+can\s+you\s+provide|do\s+you\s+(?:also\s+)?work\s+with)\b/i.test(trimmed)
+      /\b(?:please\s+let\s+me\s+know|can\s+you\s+(?:confirm|tell\s+me)|could\s+you\s+(?:confirm|tell\s+me)|i\s+(?:would\s+(?:also\s+)?)?(?:like|want)\s+to\s+know\s+(?:whether|if|what|how|why|when)|whether\s+(?:i|we|you|the|an?|our|this)\b|would\s+that\s+change|how\s+this\s+impacts?|what\s+can\s+you\s+provide|do\s+you\s+(?:also\s+)?work\s+with)\b/i.test(trimmed)
     ) {
       latestCustomerQuestions.push(trimmed);
       if (!currentTurnRequirements.some(r => r.description.includes(trimmed))) {
@@ -502,6 +509,15 @@ export function buildStructuredConversationContext(params: {
         requestedValue: resolvedChannel,
         description: `Customer confirmed initial orders arrive via ${resolvedChannel}`,
       });
+    }
+  }
+
+  // Extract order reference for customer-support turns so verified order identifiers are preserved cleanly
+  const orderRefMatch = latestMessage.match(/\border(?:\s+(?:number|no\.?|id|#))?[,:\s#-]*([A-Z]{1,6}-\d{3,10}|#?[A-Z0-9]{2,6}\d{3,10}|\d{4,10})\b/i);
+  if (orderRefMatch?.[1]) {
+    const orderDetail = `Order Reference: ${orderRefMatch[1]}`;
+    if (!facts.confirmedDetails.includes(orderDetail)) {
+      facts.confirmedDetails.push(orderDetail);
     }
   }
 

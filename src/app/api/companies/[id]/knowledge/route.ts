@@ -60,9 +60,15 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
     const validCategories: CompanyKnowledgeCategory[] = [
       'company',
       'services',
+      'technologies',
+      'pricing_rules',
+      'commercial_policies',
       'commercial',
       'partnerships',
+      'communication_preferences',
       'communication',
+      'delivery_policies',
+      'custom_instructions',
     ];
 
     const safeCategory: CompanyKnowledgeCategory = validCategories.includes(category)

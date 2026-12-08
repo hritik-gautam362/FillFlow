@@ -43,9 +43,14 @@ export async function GET(request: NextRequest) {
 
     const rawClientId = process.env.GOOGLE_CLIENT_ID || '';
     const clientId = rawClientId.trim().replace(/^["']|["']$/g, '');
-    const rawRedirectUri =
-      process.env.GOOGLE_REDIRECT_URI || `${url.origin}/api/integrations/google/callback`;
-    const redirectUri = rawRedirectUri.trim().replace(/^["']|["']$/g, '');
+    const configuredRedirect = (process.env.GOOGLE_REDIRECT_URI || '').trim().replace(/^["']|["']$/g, '');
+    const isOriginLocal = url.hostname === 'localhost' || url.hostname === '127.0.0.1';
+    const isConfiguredLocal =
+      configuredRedirect.includes('://localhost') || configuredRedirect.includes('://127.0.0.1');
+    const redirectUri =
+      configuredRedirect && !(process.env.NODE_ENV === 'production' && isConfiguredLocal && !isOriginLocal)
+        ? configuredRedirect
+        : `${url.origin}/api/integrations/google/callback`;
 
     const isSimulated =
       process.env.NODE_ENV !== 'production' &&
@@ -117,6 +122,7 @@ export async function GET(request: NextRequest) {
     authUrl.searchParams.set('response_type', 'code');
     authUrl.searchParams.set('scope', scopes.join(' '));
     authUrl.searchParams.set('access_type', 'offline'); // Required to obtain refresh_token
+    authUrl.searchParams.set('include_granted_scopes', 'true'); // Prevents Google from dropping previously approved scopes
     const requestedPrompt = url.searchParams.get('prompt');
     const promptValue =
       requestedPrompt === 'select_account' || requestedPrompt === 'consent'

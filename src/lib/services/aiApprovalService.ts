@@ -1,4 +1,5 @@
 import { prisma } from '@/lib/prisma';
+import crypto from 'crypto';
 import { AutomationType, ConnectionStatus, Prisma } from '@prisma/client';
 import {
   AiApprovalItem,
@@ -19,7 +20,16 @@ import { GoogleProvider } from './email/GoogleProvider';
 import { getGoogleProviderForCompany } from './email/emailProviderFactory';
 import { hasOutboundReplyAlreadyBeenSent } from './email/emailInboundService';
 import { IMMUTABLE_OUTBOUND_SAFETY_PATTERNS } from '@/lib/ai/permissionEngine';
-import { AIActivityLogEntry } from '@/lib/ai/permissionTypes';
+import {
+  AIActivityLogEntry,
+  RiskLevel,
+  PermissionDecision,
+  CompanyPermissionConfig,
+  ApprovalModeEligibilityResult,
+  PermissionEvaluationResult,
+} from '@/lib/ai/permissionTypes';
+import { getCompanyPermissionConfig } from './companyPermissionService';
+import { ResponseSynthesisResult } from '@/lib/ai/responseSynthesisEngine';
 import {
   parseCompanyInstruction,
   validateDraftAgainstCompanyInstruction,
@@ -28,6 +38,13 @@ import {
   validateCommercialClaims,
   sanitizeCommercialClaimsInDraft,
 } from '@/lib/ai/commercialClaimValidator';
+import {
+  executeRegenerationOperation,
+  RegenerationRequestOptions,
+  RegenerationResult,
+} from './aiRegenerationService';
+import { requireAutomationAccess } from './automationAccessService';
+import { sendWhatsAppTextMessage } from '@/lib/whatsapp';
 
 // Fast in-memory cache for approval items, dual-persisted to AutomationConnection.metadata.approvalQueue
 const memoryApprovalQueue = new Map<string, AiApprovalItem>();
@@ -41,26 +58,80 @@ export function resetMemoryApprovalQueue(): void {
 }
 
 /**
+ * Resolves the authoritative communication channel for an approval item from trusted persisted metadata.
+ * Strictly prevents inferring channel from untrusted request parameters.
+ */
+export async function resolveItemChannel(
+  item: AiApprovalItem,
+  companyId: string
+): Promise<'email' | 'whatsapp'> {
+  // 1. Explicit item property
+  if (item.channel === 'whatsapp' || item.channel === 'email') {
+    return item.channel;
+  }
+
+  // 2. Persisted policySnapshot metadata
+  if (item.policySnapshot && typeof item.policySnapshot === 'object' && !Array.isArray(item.policySnapshot)) {
+    const metaChannel = (item.policySnapshot as Record<string, unknown>).channel;
+    if (metaChannel === 'whatsapp' || metaChannel === 'email') {
+      return metaChannel;
+    }
+  }
+
+  // 3. Database Lead record check (trusted relational source)
+  if (item.leadId) {
+    try {
+      const lead = await prisma.lead.findUnique({
+        where: { id: item.leadId },
+        select: { channel: true, companyId: true },
+      });
+      if (lead && lead.companyId === companyId) {
+        if (lead.channel === 'whatsapp') return 'whatsapp';
+        if (lead.channel === 'email') return 'email';
+      }
+    } catch {}
+  }
+
+  // 4. Invariant fallback based on transport properties
+  if (item.gmailThreadId) return 'email';
+  if (item.customerEmail && item.customerEmail.includes('@')) return 'email';
+  if (item.customerEmail && (item.customerEmail.startsWith('+') || /^\d+$/.test(item.customerEmail.replace(/[\s-]/g, '')))) return 'whatsapp';
+  if (item.subject?.toLowerCase().includes('whatsapp')) return 'whatsapp';
+
+  return 'email';
+}
+
+/**
  * Creates and queues a new AI approval item.
  */
 export async function createApprovalItem(input: CreateApprovalItemInput): Promise<AiApprovalItem> {
   const itemId = `appr_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
   const now = new Date().toISOString();
 
+  // Authoritatively derive channel from input invariants
+  const resolvedChannel: 'email' | 'whatsapp' = input.channel
+    ? input.channel
+    : (input.customerEmail?.startsWith('+') || input.subject?.toLowerCase().includes('whatsapp'))
+    ? 'whatsapp'
+    : 'email';
+
   const authContext = {
     companyInstruction: input.companyInstruction,
     updatedOverrides: input.updatedOverrides,
     restrictedTopics: input.restrictedTopics,
+    allowedCalculatedPriceTokens: input.allowedCalculatedPriceTokens,
   };
 
   // If variations were not precomputed, generate them dynamically
   const rawVariations = input.variations || generateDraftVariations({
     messageText: input.latestCustomerMessage,
     baseDraft: input.baseDraft,
+    companyContext: input.companyName ? { companyId: input.companyId, name: input.companyName } : undefined,
     restrictedTopics: input.restrictedTopics,
     intent: input.intent,
     companyInstruction: input.companyInstruction,
     updatedOverrides: input.updatedOverrides,
+    allowedCalculatedPriceTokens: input.allowedCalculatedPriceTokens,
   });
 
   // Deterministically inspect all generated variations before presenting them
@@ -124,6 +195,7 @@ export async function createApprovalItem(input: CreateApprovalItemInput): Promis
   const item: AiApprovalItem = {
     id: itemId,
     companyId: input.companyId,
+    channel: resolvedChannel,
     leadId: input.leadId,
     gmailThreadId: input.gmailThreadId,
     inboundMessageId: input.inboundMessageId,
@@ -158,7 +230,12 @@ export async function createApprovalItem(input: CreateApprovalItemInput): Promis
     isEdited: false,
     companyInstruction: input.companyInstruction,
     status: initialStatus,
-    policySnapshot: input.restrictedTopics,
+    sendLockStatus: 'IDLE',
+    policySnapshot: {
+      channel: resolvedChannel,
+      restrictedTopics: input.restrictedTopics,
+    },
+    validationResult: input.validationResult,
     activityTimeline: input.activityTimeline || defaultTimeline,
     inReplyTo: input.inReplyTo || input.inboundMessageId,
     references: input.references || input.inboundMessageId,
@@ -166,50 +243,96 @@ export async function createApprovalItem(input: CreateApprovalItemInput): Promis
     updatedAt: now,
   };
 
-  // 1. Store in memory queue
-  memoryApprovalQueue.set(item.id, item);
-
-  // 2. Persist in AutomationConnection metadata for the company
-  try {
-    const connection = await prisma.automationConnection.findUnique({
-      where: {
-        companyId_automationType: {
-          companyId: input.companyId,
-          automationType: 'email',
-        },
-      },
-    });
-
-    if (connection) {
-      const currentMeta = (connection.metadata as Record<string, unknown>) || {};
-      const approvalQueue = (currentMeta.approvalQueue as Record<string, AiApprovalItem>) || {};
-      approvalQueue[item.id] = item;
-
-      await prisma.automationConnection.update({
-        where: { id: connection.id },
-        data: {
-          metadata: {
-            ...currentMeta,
-            approvalQueue,
-          } as unknown as Prisma.InputJsonValue,
-        },
-      });
-    }
-  } catch (err) {
-    console.warn(`[AI Approval Service] Non-critical persistence error in createApprovalItem:`, err);
-  }
+  // Persist across memory, relational AiApprovalItem table, and AutomationConnection metadata
+  await saveApprovalItem(item);
 
   return item;
 }
 
 /**
  * Retrieves a single approval item by ID with company isolation enforcement.
+ * Checks authoritative PostgreSQL relational record first, falling back to memory queue.
  */
 export async function getApprovalItem(
   companyId: string,
   itemId: string
 ): Promise<AiApprovalItem | null> {
-  // Check memory queue first
+  try {
+    const dbRelational = await prisma.aiApprovalItem.findUnique({
+      where: { id: itemId },
+    });
+    if (dbRelational) {
+      if (dbRelational.companyId !== companyId) {
+        return null; // Company isolation: forbidden
+      }
+      const rawPolicy = dbRelational.policySnapshot as Record<string, unknown> | null;
+      const metaChannel = rawPolicy && typeof rawPolicy === 'object' && !Array.isArray(rawPolicy) ? (rawPolicy.channel as string) : undefined;
+      const resolvedChannel: 'email' | 'whatsapp' = metaChannel === 'whatsapp' || metaChannel === 'email'
+        ? metaChannel
+        : dbRelational.gmailThreadId
+        ? 'email'
+        : dbRelational.customerEmailSnapshot?.startsWith('+')
+        ? 'whatsapp'
+        : 'email';
+
+      const mapped: AiApprovalItem = {
+        id: dbRelational.id,
+        companyId: dbRelational.companyId,
+        channel: resolvedChannel,
+        leadId: dbRelational.leadId || dbRelational.leadIdSnapshot,
+        gmailThreadId: dbRelational.gmailThreadId || undefined,
+        inboundMessageId: dbRelational.inboundMessageId,
+        customerName: dbRelational.customerNameSnapshot,
+        customerEmail: dbRelational.customerEmailSnapshot,
+        subject: dbRelational.subject,
+        latestCustomerMessage: dbRelational.latestCustomerMessage,
+        conversationHistory: (dbRelational.conversationHistory as unknown as AiApprovalItem['conversationHistory']) || [],
+        intent: dbRelational.intent,
+        riskLevel: dbRelational.riskLevel as RiskLevel,
+        permissionDecision: dbRelational.permissionDecision as PermissionDecision,
+        restrictedTopics: dbRelational.restrictedTopics,
+        whyApprovalRequired: dbRelational.whyApprovalRequired,
+        currentTurnRequirements: (dbRelational.currentTurnRequirements as unknown as AiApprovalItem['currentTurnRequirements']) || [],
+        commercialTermsDetected: dbRelational.commercialTermsDetected,
+        updatedOverrides: (dbRelational.updatedOverrides as unknown as AiApprovalItem['updatedOverrides']) || [],
+        customerHoldingResponse: dbRelational.customerHoldingResponse || undefined,
+        holdingResponseSent: dbRelational.holdingResponseSent,
+        holdingResponseSentAt: dbRelational.holdingResponseSentAt?.toISOString(),
+        holdingOutboundMessageId: dbRelational.holdingOutboundMessageId || undefined,
+        variations: dbRelational.variations as unknown as AiApprovalItem['variations'],
+        selectedVariation: dbRelational.selectedVariation as DraftVariationStyle,
+        regeneratedVersions: (dbRelational.regeneratedVersions as unknown as AiApprovalItem['regeneratedVersions']) || [],
+        currentDraft: dbRelational.currentDraft,
+        originalAiDraft: dbRelational.originalAiDraft,
+        editedDraft: dbRelational.editedDraft || undefined,
+        isEdited: dbRelational.isEdited,
+        companyInstruction: dbRelational.companyInstruction || undefined,
+        status: dbRelational.status as ApprovalStatus,
+        sendLockStatus: dbRelational.sendLockStatus,
+        activeSendAttemptId: dbRelational.activeSendAttemptId,
+        rejectionReason: dbRelational.rejectionReason || undefined,
+        approvedBy: dbRelational.approvedBy || undefined,
+        approvedAt: dbRelational.approvedAt?.toISOString(),
+        sentAt: dbRelational.sentAt?.toISOString(),
+        outboundMessageId: dbRelational.outboundMessageId || undefined,
+        policySnapshot: (dbRelational.policySnapshot as unknown as Record<string, unknown> | string[]) || undefined,
+        finalSentMessage: dbRelational.finalSentMessage || undefined,
+        validationResult: (dbRelational.validationResult as unknown as ResponseValidationResult) || undefined,
+        knowledgeSaved: dbRelational.knowledgeSaved,
+        activityTimeline: (dbRelational.activityTimeline as unknown as AIActivityLogEntry[]) || [],
+        inReplyTo: dbRelational.inReplyTo || undefined,
+        references: dbRelational.references || undefined,
+        createdAt: dbRelational.createdAt.toISOString(),
+        updatedAt: dbRelational.updatedAt.toISOString(),
+      };
+      memoryApprovalQueue.set(mapped.id, mapped);
+      return mapped;
+    }
+  } catch {
+    // Fall back to memory queue / connection metadata lookup
+  }
+
+  // Check memory queue
   const memItem = memoryApprovalQueue.get(itemId);
   if (memItem) {
     if (memItem.companyId !== companyId) {
@@ -217,6 +340,7 @@ export async function getApprovalItem(
     }
     return memItem;
   }
+
 
   // Check database
   try {
@@ -277,6 +401,84 @@ export async function listApprovalItems(
   filterStatus?: ApprovalStatus | 'ALL'
 ): Promise<AiApprovalItem[]> {
   const items: AiApprovalItem[] = [];
+
+  // 1. Authoritative Relational Database Query
+  try {
+    const dbRelationalList = await prisma.aiApprovalItem.findMany({
+      where: {
+        companyId,
+        ...(filterStatus && filterStatus !== 'ALL' ? { status: filterStatus } : {}),
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    if (dbRelationalList && dbRelationalList.length > 0) {
+      return dbRelationalList.map((dbRelational) => {
+        const rawPolicy = dbRelational.policySnapshot as Record<string, unknown> | null;
+        const metaChannel = rawPolicy && typeof rawPolicy === 'object' && !Array.isArray(rawPolicy) ? (rawPolicy.channel as string) : undefined;
+        const resolvedChannel: 'email' | 'whatsapp' = metaChannel === 'whatsapp' || metaChannel === 'email'
+          ? metaChannel
+          : dbRelational.gmailThreadId
+          ? 'email'
+          : dbRelational.customerEmailSnapshot?.startsWith('+')
+          ? 'whatsapp'
+          : 'email';
+
+        return {
+          id: dbRelational.id,
+          companyId: dbRelational.companyId,
+          channel: resolvedChannel,
+          leadId: dbRelational.leadId || dbRelational.leadIdSnapshot,
+        gmailThreadId: dbRelational.gmailThreadId || undefined,
+        inboundMessageId: dbRelational.inboundMessageId,
+        customerName: dbRelational.customerNameSnapshot,
+        customerEmail: dbRelational.customerEmailSnapshot,
+        subject: dbRelational.subject,
+        latestCustomerMessage: dbRelational.latestCustomerMessage,
+        conversationHistory: (dbRelational.conversationHistory as unknown as AiApprovalItem['conversationHistory']) || [],
+        intent: dbRelational.intent,
+        riskLevel: dbRelational.riskLevel as RiskLevel,
+        permissionDecision: dbRelational.permissionDecision as PermissionDecision,
+        restrictedTopics: dbRelational.restrictedTopics,
+        whyApprovalRequired: dbRelational.whyApprovalRequired,
+        currentTurnRequirements: (dbRelational.currentTurnRequirements as unknown as AiApprovalItem['currentTurnRequirements']) || [],
+        commercialTermsDetected: dbRelational.commercialTermsDetected,
+        updatedOverrides: (dbRelational.updatedOverrides as unknown as AiApprovalItem['updatedOverrides']) || [],
+        customerHoldingResponse: dbRelational.customerHoldingResponse || undefined,
+        holdingResponseSent: dbRelational.holdingResponseSent,
+        holdingResponseSentAt: dbRelational.holdingResponseSentAt?.toISOString(),
+        holdingOutboundMessageId: dbRelational.holdingOutboundMessageId || undefined,
+        variations: dbRelational.variations as unknown as AiApprovalItem['variations'],
+        selectedVariation: dbRelational.selectedVariation as DraftVariationStyle,
+        regeneratedVersions: (dbRelational.regeneratedVersions as unknown as AiApprovalItem['regeneratedVersions']) || [],
+        currentDraft: dbRelational.currentDraft,
+        originalAiDraft: dbRelational.originalAiDraft,
+        editedDraft: dbRelational.editedDraft || undefined,
+        isEdited: dbRelational.isEdited,
+        companyInstruction: dbRelational.companyInstruction || undefined,
+        status: dbRelational.status as ApprovalStatus,
+        sendLockStatus: dbRelational.sendLockStatus,
+        activeSendAttemptId: dbRelational.activeSendAttemptId,
+        rejectionReason: dbRelational.rejectionReason || undefined,
+        approvedBy: dbRelational.approvedBy || undefined,
+        approvedAt: dbRelational.approvedAt?.toISOString(),
+        sentAt: dbRelational.sentAt?.toISOString(),
+        outboundMessageId: dbRelational.outboundMessageId || undefined,
+        policySnapshot: (dbRelational.policySnapshot as unknown as Record<string, unknown> | string[]) || undefined,
+        finalSentMessage: dbRelational.finalSentMessage || undefined,
+        validationResult: (dbRelational.validationResult as unknown as ResponseValidationResult) || undefined,
+        knowledgeSaved: dbRelational.knowledgeSaved,
+        activityTimeline: (dbRelational.activityTimeline as unknown as AIActivityLogEntry[]) || [],
+        inReplyTo: dbRelational.inReplyTo || undefined,
+        references: dbRelational.references || undefined,
+        createdAt: dbRelational.createdAt.toISOString(),
+        updatedAt: dbRelational.updatedAt.toISOString(),
+      };
+    });
+    }
+  } catch (dbErr) {
+    console.warn('[AI Approval Service] Fallback from relational query to legacy cache:', dbErr);
+  }
 
   // 1. Gather from memory queue
   for (const item of memoryApprovalQueue.values()) {
@@ -720,75 +922,28 @@ export function validateEditedDraftText(
 /**
  * Regenerates an AI approval draft variation with safe deterministic constraints.
  * Changes phrasing/wording without altering pricing, commission, deadlines, or facts.
+ * Backed by durable AiRegenerationOperation database ledger with atomic claiming and lease fencing.
  */
 export async function regenerateApprovalDraft(
   companyId: string,
   itemId: string,
   variationStyle: DraftVariationStyle,
-  instructions?: string
-): Promise<{ success: boolean; item?: AiApprovalItem; newVersion?: string; error?: string }> {
-  const item = await getApprovalItem(companyId, itemId);
-  if (!item) {
-    return { success: false, error: `Approval item ${itemId} not found or unauthorized for company ${companyId}` };
+  instructions?: string,
+  options?: RegenerationRequestOptions
+): Promise<RegenerationResult> {
+  const result = await executeRegenerationOperation(
+    companyId,
+    itemId,
+    variationStyle,
+    instructions,
+    options
+  );
+
+  if (result.success && result.item) {
+    memoryApprovalQueue.set(result.item.id, result.item);
   }
 
-  if (item.status !== 'PENDING') {
-    return { success: false, error: `Cannot regenerate draft for an item with status ${item.status}` };
-  }
-
-  const normalizedStyle: 'professional' | 'relationship' | 'concise' =
-    variationStyle === 'warm' ? 'relationship' : variationStyle;
-
-  const currentStyleText = item.variations[normalizedStyle] || item.currentDraft;
-
-  const newVersion = regenerateDraftVariation({
-    currentVariationText: currentStyleText,
-    style: normalizedStyle,
-    instructions: instructions || item.companyInstruction,
-    intent: item.intent,
-    restrictedTopics: item.restrictedTopics,
-    customerMessage: item.latestCustomerMessage,
-  });
-
-  if (instructions && instructions.trim().length > 0) {
-    item.companyInstruction = instructions.trim();
-  }
-
-  const now = new Date().toISOString();
-  const regeneratedList = item.regeneratedVersions || [];
-  regeneratedList.push({
-    id: `reg_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
-    style: normalizedStyle,
-    text: newVersion,
-    content: newVersion,
-    timestamp: now,
-  });
-  item.regeneratedVersions = regeneratedList;
-  item.variations[normalizedStyle] = newVersion;
-  if (normalizedStyle === 'relationship') {
-    item.variations.warm = newVersion;
-  }
-
-  // If currently viewing or selected this variation, update current draft
-  if (item.selectedVariation === normalizedStyle || item.selectedVariation === variationStyle) {
-    item.currentDraft = newVersion;
-    item.isEdited = false;
-    item.editedDraft = undefined;
-  }
-  item.updatedAt = now;
-
-  const timeline = item.activityTimeline || [];
-  timeline.push({
-    id: `act_${Date.now()}_regen`,
-    timestamp: now,
-    step: 'Draft Regenerated',
-    details: `Regenerated ${normalizedStyle} wording while strictly preserving factual constraints`,
-    status: 'success',
-  });
-  item.activityTimeline = timeline;
-
-  await saveApprovalItem(item);
-  return { success: true, item, newVersion };
+  return result;
 }
 
 /**
@@ -957,14 +1112,17 @@ export async function reopenApprovalItem(
  * - Enforces safety validation on human edited responses.
  * - Preserves complete internal audit trail.
  */
+export interface ApproveAndSendOptions {
+  finalDraft?: string;
+  userEmail?: string;
+  provider?: EmailProvider;
+  operationKey?: string;
+}
+
 export async function approveAndSendItem(
   companyId: string,
   itemId: string,
-  options?: {
-    finalDraft?: string;
-    userEmail?: string;
-    provider?: EmailProvider;
-  }
+  options?: ApproveAndSendOptions
 ): Promise<SendApprovalItemResult> {
   // Concurrency lock check
   if (inFlightSendingItems.has(itemId)) {
@@ -980,6 +1138,38 @@ export async function approveAndSendItem(
       success: false,
       error: `Approval item ${itemId} not found or unauthorized for company ${companyId}`,
     };
+  }
+
+  // Check for idempotent retry if operationKey was provided
+  if (options?.operationKey) {
+    try {
+      const existingAttempt = await prisma.aiApprovalSendAttempt.findUnique({
+        where: {
+          companyIdSnapshot_approvalItemIdSnapshot_operationKey: {
+            companyIdSnapshot: companyId,
+            approvalItemIdSnapshot: itemId,
+            operationKey: options.operationKey,
+          },
+        },
+        select: { status: true, outboundMessageId: true },
+      });
+
+      if (existingAttempt) {
+        if (existingAttempt.status === 'SENT') {
+          return {
+            success: true,
+            item,
+            outboundMessageId: existingAttempt.outboundMessageId || item.outboundMessageId,
+          };
+        }
+        if (existingAttempt.status === 'INITIATED') {
+          return {
+            success: false,
+            error: `Send attempt for approval item ${itemId} with this operation key is already in progress.`,
+          };
+        }
+      }
+    } catch {}
   }
 
   // 1. DUPLICATE SEND PREVENTION
@@ -1004,6 +1194,27 @@ export async function approveAndSendItem(
     };
   }
 
+  // 0. Load Company Permissions & Mode
+  const permConfig = await getCompanyPermissionConfig(companyId);
+
+  // 0A. Emergency Outbound Pause Check (Platform-Wide Safety Gate)
+  if (permConfig.outboundPaused) {
+    return {
+      success: false,
+      error: 'Emergency outbound pause is active: outbound communications are temporarily suspended for this company.',
+    };
+  }
+
+  // 0B. Restricted Mode Policy Check at Execution Boundary
+  if (permConfig.autonomyMode === 'RESTRICTED_MODE') {
+    if (item.status === 'BLOCKED' || item.permissionDecision === 'BLOCKED' || (item.commercialTermsDetected && item.commercialTermsDetected.length > 0)) {
+      return {
+        success: false,
+        error: `Restricted Mode active: Disallowed action or commercial commitment blocked at execution boundary (${itemId}).`,
+      };
+    }
+  }
+
   if (item.status === 'REJECTED') {
     return {
       success: false,
@@ -1018,6 +1229,15 @@ export async function approveAndSendItem(
     };
   }
 
+  // 0C. Human Operator Authorization Check (Current Release Safety Mandate)
+  const operatorEmail = options?.userEmail?.trim();
+  if (!operatorEmail || operatorEmail === 'simulated' || operatorEmail === 'anonymous') {
+    return {
+      success: false,
+      error: 'Human operator authorization is required before dispatching approval item.',
+    };
+  }
+
   inFlightSendingItems.add(itemId);
 
   try {
@@ -1025,6 +1245,130 @@ export async function approveAndSendItem(
     const textToSend = options?.finalDraft && options.finalDraft.trim().length > 0
       ? options.finalDraft.trim()
       : item.currentDraft;
+
+    // Check relational table row lock status if exists
+    let dbRelationalItem: { id: string; sendLockStatus: string; status: string } | null = null;
+    try {
+      dbRelationalItem = await prisma.aiApprovalItem.findUnique({
+        where: { id: itemId },
+        select: { id: true, sendLockStatus: true, status: true },
+      });
+    } catch {}
+
+    const operationKey = options?.operationKey || `op_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+    const attemptId = `att_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+    const lockToken = crypto.randomUUID();
+    const lockExpiresAt = new Date(Date.now() + 60000);
+    const contentHash = crypto.createHash('sha256').update(textToSend.trim()).digest('hex');
+    let sendAttemptCreated = false;
+
+    if (dbRelationalItem) {
+      if (dbRelationalItem.status === 'APPROVED_AND_SENT' || dbRelationalItem.status === 'EDITED_AND_SENT') {
+        return {
+          success: false,
+          error: `Approval item ${itemId} has already been sent (status: ${dbRelationalItem.status})`,
+        };
+      }
+      if (dbRelationalItem.sendLockStatus === 'UNCERTAIN' || dbRelationalItem.sendLockStatus === 'MANUAL_REVIEW') {
+        return {
+          success: false,
+          error: `Approval item ${itemId} is in ${dbRelationalItem.sendLockStatus} status and requires reconciliation before resending.`,
+        };
+      }
+
+      // ATOMIC CLAIM: Atomically transition sendLockStatus from IDLE to SENDING in PostgreSQL
+      // Serializes concurrent attempts and guarantees exactly one winner even across independent processes
+      const claimResult = await prisma.$queryRaw<Array<{ id: string }>>`
+        UPDATE "AiApprovalItem"
+        SET "sendLockStatus" = 'SENDING',
+            "activeSendAttemptId" = ${attemptId},
+            "updatedAt" = NOW()
+        WHERE "id" = ${itemId}
+          AND "companyId" = ${companyId}
+          AND "sendLockStatus" = 'IDLE'
+          AND "status" NOT IN ('APPROVED_AND_SENT', 'EDITED_AND_SENT', 'REJECTED', 'BLOCKED')
+        RETURNING "id"
+      `;
+
+      if (!claimResult || claimResult.length === 0) {
+        return {
+          success: false,
+          error: `Approval item ${itemId} is already in the process of being sent or has already been sent.`,
+        };
+      }
+    }
+
+    // Evaluate Idempotency / Send Attempt record
+    let existingAttempt: { status: string; outboundMessageId: string | null } | null = null;
+    try {
+      existingAttempt = await prisma.aiApprovalSendAttempt.findUnique({
+        where: {
+          companyIdSnapshot_approvalItemIdSnapshot_operationKey: {
+            companyIdSnapshot: companyId,
+            approvalItemIdSnapshot: itemId,
+            operationKey,
+          },
+        },
+        select: { status: true, outboundMessageId: true },
+      });
+    } catch {}
+
+    if (existingAttempt) {
+      if (existingAttempt.status === 'SENT') {
+        if (dbRelationalItem) {
+          await prisma.aiApprovalItem.updateMany({
+            where: { id: itemId, activeSendAttemptId: attemptId },
+            data: { sendLockStatus: 'IDLE', activeSendAttemptId: null },
+          });
+        }
+        return {
+          success: true,
+          item,
+          outboundMessageId: existingAttempt.outboundMessageId || item.outboundMessageId,
+        };
+      }
+      if (existingAttempt.status === 'INITIATED') {
+        if (dbRelationalItem) {
+          await prisma.aiApprovalItem.updateMany({
+            where: { id: itemId, activeSendAttemptId: attemptId },
+            data: { sendLockStatus: 'IDLE', activeSendAttemptId: null },
+          });
+        }
+        return {
+          success: false,
+          error: `Send attempt with operation key ${operationKey} is already in progress.`,
+        };
+      }
+    }
+
+    // Create durable attempt record in INITIATED status
+    try {
+      const comp = await prisma.company.findUnique({ where: { id: companyId }, select: { id: true } });
+      if (comp) {
+        await prisma.aiApprovalSendAttempt.create({
+          data: {
+            id: attemptId,
+            companyId,
+            companyIdSnapshot: companyId,
+            approvalItemId: dbRelationalItem ? itemId : null,
+            approvalItemIdSnapshot: itemId,
+            operationKey,
+            status: 'INITIATED',
+            lockToken,
+            lockExpiresAt,
+            provider: options?.provider ? 'mock' : 'google',
+            recipientSnapshot: item.customerEmail || 'unknown@example.com',
+            contentHash,
+            quotaPeriodStart: new Date(),
+            quotaDeducted: false,
+            sendStartedAt: new Date(),
+          },
+        });
+        sendAttemptCreated = true;
+      }
+    } catch (attErr) {
+      console.warn('[AI Approval Service] Non-critical SendAttempt creation note:', attErr);
+    }
 
     const isEdited = Boolean(options?.finalDraft && options.finalDraft.trim() !== item.originalAiDraft.trim());
     let validation: ResponseValidationResult | undefined;
@@ -1041,6 +1385,12 @@ export async function approveAndSendItem(
         companyInstruction: item.companyInstruction,
       });
       if (!validation.isValid) {
+        if (dbRelationalItem) {
+          await prisma.aiApprovalItem.updateMany({
+            where: { id: itemId, activeSendAttemptId: attemptId },
+            data: { sendLockStatus: 'IDLE', activeSendAttemptId: null },
+          });
+        }
         return {
           success: false,
           error: `Validation failed: ${validation.issues.join('; ')}`,
@@ -1060,7 +1410,149 @@ export async function approveAndSendItem(
       };
     }
 
+    // Authoritatively resolve target channel from trusted persisted metadata
+    const targetChannel = await resolveItemChannel(item, companyId);
+
+    if (targetChannel === 'whatsapp') {
+      // 1. WhatsApp Access Verification (Independent Channel Authorization)
+      const accessCheck = await requireAutomationAccess(companyId, AutomationType.whatsapp);
+      if (!accessCheck.allowed) {
+        if (dbRelationalItem) {
+          await prisma.aiApprovalItem.updateMany({
+            where: { id: itemId, activeSendAttemptId: attemptId },
+            data: { sendLockStatus: 'IDLE', activeSendAttemptId: null },
+          });
+        }
+        return {
+          success: false,
+          error: accessCheck.message || 'WhatsApp automation is locked or not authorized for this company.',
+        };
+      }
+
+      // 1B. WhatsApp Connection Status Verification
+      const waConn = await prisma.automationConnection.findUnique({
+        where: {
+          companyId_automationType: {
+            companyId,
+            automationType: AutomationType.whatsapp,
+          },
+        },
+      });
+      if (!waConn || waConn.status === ConnectionStatus.disconnected) {
+        if (dbRelationalItem) {
+          await prisma.aiApprovalItem.updateMany({
+            where: { id: itemId, activeSendAttemptId: attemptId },
+            data: { sendLockStatus: 'IDLE', activeSendAttemptId: null },
+          });
+        }
+        return {
+          success: false,
+          error: 'WhatsApp automation connection is not active or connected for this company.',
+        };
+      }
+
+      // 2. Dispatch via sendWhatsAppTextMessage
+      const cleanPhone = (item.customerEmail || '').replace(/[^0-9]/g, '');
+      const waSendResult = await sendWhatsAppTextMessage(cleanPhone, textToSend);
+
+      if (!waSendResult.success) {
+        if (dbRelationalItem) {
+          await prisma.aiApprovalItem.updateMany({
+            where: { id: itemId, activeSendAttemptId: attemptId },
+            data: { sendLockStatus: 'IDLE', activeSendAttemptId: null },
+          });
+        }
+        return {
+          success: false,
+          error: waSendResult.error || 'Failed to dispatch approved WhatsApp message.',
+        };
+      }
+
+      const outboundMsgId = waSendResult.messageId || `wa_${Date.now()}`;
+      const nowIso = new Date().toISOString();
+      const updatedTimeline = [
+        ...(item.activityTimeline || []),
+        {
+          id: `act_${Date.now()}_send`,
+          timestamp: nowIso,
+          step: 'Dispatched to Customer',
+          details: `Sent approved response to +${cleanPhone} via WhatsApp Cloud API`,
+          status: 'success' as const,
+        },
+      ];
+
+      const finalStatus: ApprovalStatus = isEdited ? 'EDITED_AND_SENT' : 'APPROVED_AND_SENT';
+      const updatedItem: AiApprovalItem = {
+        ...item,
+        status: finalStatus,
+        currentDraft: textToSend,
+        editedDraft: isEdited ? textToSend : item.editedDraft,
+        isEdited: item.isEdited || isEdited,
+        approvedBy: options?.userEmail || 'Operator',
+        approvedAt: nowIso,
+        sentAt: nowIso,
+        outboundMessageId: outboundMsgId,
+        finalSentMessage: textToSend,
+        activityTimeline: updatedTimeline,
+        updatedAt: nowIso,
+      };
+
+      await saveApprovalItem(updatedItem);
+
+      if (dbRelationalItem) {
+        await prisma.aiApprovalItem.updateMany({
+          where: { id: itemId },
+          data: {
+            status: finalStatus,
+            sendLockStatus: 'IDLE',
+            activeSendAttemptId: null,
+            currentDraft: textToSend,
+            editedDraft: isEdited ? textToSend : undefined,
+            isEdited: item.isEdited || isEdited,
+            approvedBy: options?.userEmail || 'Operator',
+            approvedAt: new Date(),
+            sentAt: new Date(),
+            outboundMessageId: outboundMsgId,
+            finalSentMessage: textToSend,
+          },
+        });
+      }
+
+      if (sendAttemptCreated) {
+        try {
+          await prisma.aiApprovalSendAttempt.update({
+            where: { id: attemptId },
+            data: {
+              status: 'COMPLETED',
+              completedAt: new Date(),
+            },
+          });
+        } catch {}
+      }
+
+      return {
+        success: true,
+        item: updatedItem,
+        outboundMessageId: outboundMsgId,
+      };
+    }
+
     // 3. RETRIEVE OR INITIALIZE ACTIVE PROVIDER & MANAGE QUOTA RESERVATION
+    // Platform Guard: Verify email automation access is authorized and not revoked
+    const emailAccessCheck = await requireAutomationAccess(companyId, AutomationType.email);
+    if (!emailAccessCheck.allowed) {
+      if (dbRelationalItem) {
+        await prisma.aiApprovalItem.updateMany({
+          where: { id: itemId, activeSendAttemptId: attemptId },
+          data: { sendLockStatus: 'IDLE', activeSendAttemptId: null },
+        });
+      }
+      return {
+        success: false,
+        error: emailAccessCheck.message || 'Email automation is locked or revoked for this company.',
+      };
+    }
+
     let activeProvider = options?.provider;
     let quotaReserved = false;
     let companySenderAddress: string | undefined;
@@ -1083,6 +1575,12 @@ export async function approveAndSendItem(
       }
 
       if (!connection || connection.status !== ConnectionStatus.connected || connection.provider !== 'google') {
+        if (dbRelationalItem) {
+          await prisma.aiApprovalItem.updateMany({
+            where: { id: itemId, activeSendAttemptId: attemptId },
+            data: { sendLockStatus: 'IDLE', activeSendAttemptId: null },
+          });
+        }
         return {
           success: false,
           error: 'Gmail connection is not active. Reconnect Gmail before sending.',
@@ -1100,12 +1598,26 @@ export async function approveAndSendItem(
       try {
         const quotaReservation = await reserveEmailQuota(companyId, item.inboundMessageId);
         if (!quotaReservation.success) {
+          if (dbRelationalItem) {
+            await prisma.aiApprovalItem.updateMany({
+              where: { id: itemId, activeSendAttemptId: attemptId },
+              data: { sendLockStatus: 'IDLE', activeSendAttemptId: null },
+            });
+          }
           return {
             success: false,
             error: `Insufficient quota: ${quotaReservation.reason || 'Email quota limit reached'}`,
           };
         }
         quotaReserved = true;
+        if (sendAttemptCreated) {
+          try {
+            await prisma.aiApprovalSendAttempt.update({
+              where: { id: attemptId },
+              data: { quotaDeducted: true },
+            });
+          } catch {}
+        }
       } catch (quotaErr) {
         console.warn(`[AI Approval Service] Non-critical quota check warning for ${companyId}:`, quotaErr);
       }
@@ -1120,6 +1632,12 @@ export async function approveAndSendItem(
           } catch {
             // Non-critical quota release error
           }
+        }
+        if (dbRelationalItem) {
+          await prisma.aiApprovalItem.updateMany({
+            where: { id: itemId, activeSendAttemptId: attemptId },
+            data: { sendLockStatus: 'IDLE', activeSendAttemptId: null },
+          });
         }
         return {
           success: false,
@@ -1256,12 +1774,56 @@ export async function approveAndSendItem(
     }
 
     if (!sendResult.success) {
+      const isAmbiguousTimeout = /timeout|504|econnreset|etimedout|socket hang up|abort/i.test(sendResult.error || '');
+      if (isAmbiguousTimeout) {
+        if (sendAttemptCreated) {
+          try {
+            await prisma.aiApprovalSendAttempt.update({
+              where: { id: attemptId },
+              data: {
+                status: 'UNCERTAIN',
+                errorMessage: sendResult.error,
+              },
+            });
+            if (dbRelationalItem) {
+              await prisma.aiApprovalItem.update({
+                where: { id: itemId },
+                data: { sendLockStatus: 'UNCERTAIN' },
+              });
+            }
+          } catch {}
+        }
+        return {
+          success: false,
+          error: `Dispatch operation timed out or was interrupted. Status marked UNCERTAIN for reconciliation: ${sendResult.error}`,
+        };
+      }
+
       if (quotaReserved) {
         try {
           await releaseEmailQuota(companyId, item.inboundMessageId, sendResult.error || 'SEND_FAILED');
         } catch {
           // Non-critical quota release error
         }
+      }
+
+      if (sendAttemptCreated) {
+        try {
+          await prisma.aiApprovalSendAttempt.update({
+            where: { id: attemptId },
+            data: {
+              status: 'FAILED',
+              errorMessage: sendResult.error,
+              completedAt: new Date(),
+            },
+          });
+          if (dbRelationalItem) {
+            await prisma.aiApprovalItem.update({
+              where: { id: itemId },
+              data: { sendLockStatus: 'IDLE', activeSendAttemptId: null },
+            });
+          }
+        } catch {}
       }
 
       const isAuthError =
@@ -1317,6 +1879,28 @@ export async function approveAndSendItem(
       status: 'success',
     });
     item.activityTimeline = timeline;
+
+    if (sendAttemptCreated) {
+      try {
+        await prisma.aiApprovalSendAttempt.update({
+          where: { id: attemptId },
+          data: {
+            status: 'SENT',
+            outboundMessageId: sendResult.providerMessageId,
+            completedAt: new Date(),
+          },
+        });
+        if (dbRelationalItem) {
+          await prisma.aiApprovalItem.update({
+            where: { id: itemId },
+            data: {
+              sendLockStatus: 'IDLE',
+              activeSendAttemptId: null,
+            },
+          });
+        }
+      } catch {}
+    }
 
     await saveApprovalItem(item);
 
@@ -1407,6 +1991,102 @@ async function saveApprovalItem(item: AiApprovalItem): Promise<void> {
   memoryApprovalQueue.set(item.id, item);
 
   try {
+    const companyExists = await prisma.company.findUnique({
+      where: { id: item.companyId },
+      select: { id: true },
+    });
+
+    if (companyExists) {
+      let validLeadId: string | null = null;
+      if (item.leadId) {
+        const leadMatch = await prisma.lead.findUnique({
+          where: { id: item.leadId },
+          select: { id: true, companyId: true },
+        });
+        if (leadMatch && leadMatch.companyId === item.companyId) {
+          validLeadId = leadMatch.id;
+        }
+      }
+
+      await prisma.aiApprovalItem.upsert({
+        where: { id: item.id },
+        create: {
+          id: item.id,
+          companyId: item.companyId,
+          leadId: validLeadId,
+          leadIdSnapshot: item.leadId || 'UNKNOWN_LEAD',
+          customerEmailSnapshot: item.customerEmail || 'unknown@example.com',
+          customerNameSnapshot: item.customerName || 'Unknown',
+          gmailThreadId: item.gmailThreadId,
+          inboundMessageId: item.inboundMessageId || item.id,
+          subject: item.subject || 'No Subject',
+          latestCustomerMessage: item.latestCustomerMessage || '',
+          conversationHistory: (item.conversationHistory as unknown as Prisma.InputJsonValue) || [],
+          intent: item.intent || 'GENERAL_INQUIRY',
+          riskLevel: item.riskLevel || 'LOW',
+          permissionDecision: item.permissionDecision || 'REQUIRE_APPROVAL',
+          restrictedTopics: item.restrictedTopics || [],
+          whyApprovalRequired: item.whyApprovalRequired || [],
+          currentTurnRequirements: (item.currentTurnRequirements as unknown as Prisma.InputJsonValue) || [],
+          commercialTermsDetected: item.commercialTermsDetected || [],
+          updatedOverrides: (item.updatedOverrides as unknown as Prisma.InputJsonValue) || [],
+          customerHoldingResponse: item.customerHoldingResponse,
+          holdingResponseSent: Boolean(item.holdingResponseSent),
+          holdingResponseSentAt: item.holdingResponseSentAt ? new Date(item.holdingResponseSentAt) : null,
+          holdingOutboundMessageId: item.holdingOutboundMessageId,
+          variations: item.variations as unknown as Prisma.InputJsonValue,
+          selectedVariation: item.selectedVariation || 'professional',
+          regeneratedVersions: (item.regeneratedVersions as unknown as Prisma.InputJsonValue) || [],
+          currentDraft: item.currentDraft || '',
+          originalAiDraft: item.originalAiDraft || '',
+          editedDraft: item.editedDraft,
+          isEdited: Boolean(item.isEdited),
+          companyInstruction: item.companyInstruction,
+          status: item.status,
+          sendLockStatus: 'IDLE',
+          rejectionReason: item.rejectionReason,
+          approvedBy: item.approvedBy,
+          approvedAt: item.approvedAt ? new Date(item.approvedAt) : null,
+          sentAt: item.sentAt ? new Date(item.sentAt) : null,
+          outboundMessageId: item.outboundMessageId,
+          policySnapshot: (item.policySnapshot as unknown as Prisma.InputJsonValue) || Prisma.DbNull,
+          finalSentMessage: item.finalSentMessage,
+          validationResult: (item.validationResult as unknown as Prisma.InputJsonValue) || Prisma.DbNull,
+          knowledgeSaved: Boolean(item.knowledgeSaved),
+          activityTimeline: (item.activityTimeline as unknown as Prisma.InputJsonValue) || [],
+          inReplyTo: item.inReplyTo,
+          references: item.references,
+          createdAt: item.createdAt ? new Date(item.createdAt) : new Date(),
+          updatedAt: item.updatedAt ? new Date(item.updatedAt) : new Date(),
+        },
+        update: {
+          currentDraft: item.currentDraft,
+          selectedVariation: item.selectedVariation,
+          editedDraft: item.editedDraft,
+          isEdited: Boolean(item.isEdited),
+          status: item.status,
+          rejectionReason: item.rejectionReason,
+          approvedBy: item.approvedBy,
+          approvedAt: item.approvedAt ? new Date(item.approvedAt) : null,
+          sentAt: item.sentAt ? new Date(item.sentAt) : null,
+          outboundMessageId: item.outboundMessageId,
+          finalSentMessage: item.finalSentMessage,
+          validationResult: (item.validationResult as unknown as Prisma.InputJsonValue) || Prisma.DbNull,
+          knowledgeSaved: Boolean(item.knowledgeSaved),
+          activityTimeline: (item.activityTimeline as unknown as Prisma.InputJsonValue) || [],
+          variations: item.variations as unknown as Prisma.InputJsonValue,
+          regeneratedVersions: (item.regeneratedVersions as unknown as Prisma.InputJsonValue) || [],
+          updatedOverrides: (item.updatedOverrides as unknown as Prisma.InputJsonValue) || [],
+          updatedAt: item.updatedAt ? new Date(item.updatedAt) : new Date(),
+        },
+      });
+    }
+  } catch (relationalErr) {
+    console.warn('[AI Approval Service] Non-critical relational DB save notice for ' + item.id + ':', relationalErr);
+  }
+
+
+  try {
     const connection = await prisma.automationConnection.findUnique({
       where: {
         companyId_automationType: {
@@ -1461,3 +2141,284 @@ function formatApprovalEmailHtml(params: {
 </html>`;
 }
 
+
+/**
+ * Reconciles send attempts stuck in UNCERTAIN or expired INITIATED status against Gmail thread records.
+ * STRICT SAFETY: Never automatically retries or dispatches duplicate emails.
+ * Only verifies whether an outbound message was already accepted/delivered by Google.
+ */
+export async function reconcileUncertainSendAttempts(companyId?: string): Promise<{
+  reconciledCount: number;
+  markedSent: number;
+  markedFailed: number;
+  markedManualReview: number;
+}> {
+  const now = new Date();
+  // Safe aging window: Ensure attempt has aged at least 15 seconds to allow Gmail eventual consistency indexing
+  const ageThreshold = new Date(Date.now() - 15000);
+  const whereClause: Prisma.AiApprovalSendAttemptWhereInput = {
+    OR: [
+      { status: 'UNCERTAIN', sendStartedAt: { lt: ageThreshold } },
+      { status: 'INITIATED', lockExpiresAt: { lt: now } },
+    ],
+    ...(companyId ? { companyIdSnapshot: companyId } : {}),
+  };
+
+  const attempts = await prisma.aiApprovalSendAttempt.findMany({
+    where: whereClause,
+    take: 50,
+  });
+
+  let markedSent = 0;
+  let markedFailed = 0;
+  let markedManualReview = 0;
+
+  for (const attempt of attempts) {
+    try {
+      const cId = attempt.companyIdSnapshot;
+      const itemId = attempt.approvalItemIdSnapshot;
+      const item = await getApprovalItem(cId, itemId);
+
+      if (!item) {
+        await prisma.aiApprovalSendAttempt.update({
+          where: { id: attempt.id },
+          data: { status: 'FAILED', errorMessage: 'Associated approval item not found during reconciliation', completedAt: now },
+        });
+        markedFailed++;
+        continue;
+      }
+
+      let outboundSent = false;
+      const verifiedMessageId: string | undefined = undefined;
+
+      try {
+        const provider = await getGoogleProviderForCompany(cId);
+        if (item.gmailThreadId && provider?.hasOutboundReply) {
+          outboundSent = await provider.hasOutboundReply(item.gmailThreadId, item.inboundMessageId);
+        }
+      } catch (checkErr) {
+        console.warn(`[Reconciliation] Provider check error for attempt ${attempt.id}:`, checkErr);
+      }
+
+      if (outboundSent) {
+        const updateRes = await prisma.aiApprovalSendAttempt.updateMany({
+          where: {
+            id: attempt.id,
+            status: { in: ['UNCERTAIN', 'INITIATED'] },
+          },
+          data: {
+            status: 'SENT',
+            completedAt: now,
+          },
+        });
+
+        if (updateRes.count > 0) {
+          await prisma.aiApprovalItem.updateMany({
+            where: { id: itemId },
+            data: {
+              status: item.isEdited ? 'EDITED_AND_SENT' : 'APPROVED_AND_SENT',
+              sendLockStatus: 'IDLE',
+              activeSendAttemptId: null,
+              sentAt: now,
+            },
+          });
+
+          try {
+            await commitEmailQuota(cId, item.inboundMessageId, {
+              leadId: item.leadId,
+              outboundMessageId: verifiedMessageId || attempt.outboundMessageId,
+              reservedPeriodStart: attempt.quotaPeriodStart,
+            });
+          } catch {}
+
+          markedSent++;
+        }
+      } else {
+        // SAFE QUARANTINE: Absence from Gmail thread check is NEVER definitive proof of non-delivery.
+        // Marking as FAILED and unlocking to IDLE would risk duplicate emails!
+        // Instead, transition attempt to MANUAL_REVIEW and lock the item in MANUAL_REVIEW.
+        const updateRes = await prisma.aiApprovalSendAttempt.updateMany({
+          where: {
+            id: attempt.id,
+            status: { in: ['UNCERTAIN', 'INITIATED'] },
+          },
+          data: {
+            status: 'MANUAL_REVIEW',
+            errorMessage: 'Ambiguous delivery: Outbound message not confirmed in Gmail thread. Quarantined for manual review to prevent duplicate sends.',
+            completedAt: now,
+          },
+        });
+
+        if (updateRes.count > 0) {
+          await prisma.aiApprovalItem.updateMany({
+            where: { id: itemId },
+            data: {
+              sendLockStatus: 'MANUAL_REVIEW',
+            },
+          });
+          markedManualReview++;
+        }
+      }
+    } catch (recErr) {
+      console.error(`[Reconciliation] Error processing attempt ${attempt.id}:`, recErr);
+    }
+  }
+
+  return {
+    reconciledCount: attempts.length,
+    markedSent,
+    markedFailed,
+    markedManualReview,
+  };
+}
+
+/**
+ * Evaluates operational AI approval mode eligibility for an inbound customer inquiry proposal.
+ *
+ * Implements Phase 3 Milestone B boundaries:
+ * 1. Approval Mode (default):
+ *    - Inbound inquiry enters the human approval queue (READY_FOR_REVIEW).
+ *    - No message is sent without human approval.
+ * 2. Auto Mode:
+ *    - Eligible, verified, authorized and low-risk responses may be sent automatically.
+ *    - Unsupported, conflicting, uncertain or restricted responses MUST be escalated to human approval.
+ *    - Authorization must be checked immediately before dispatch.
+ *    - Remains disabled by default; not enabled for real customers during evaluation.
+ * 3. Restricted Mode:
+ *    - AI may only perform explicitly permitted operations.
+ *    - Disallowed actions are blocked at execution time.
+ *    - Restricted operations can never be bypassed through another channel or API.
+ */
+export function evaluateApprovalModeEligibility(params: {
+  companyId: string;
+  permissionConfig: CompanyPermissionConfig;
+  permissionEvaluation: PermissionEvaluationResult;
+  universalSynthesisResult?: ResponseSynthesisResult;
+  automationAccessAllowed: boolean;
+  channel: 'email' | 'whatsapp';
+}): ApprovalModeEligibilityResult {
+  const {
+    permissionConfig,
+    permissionEvaluation,
+    universalSynthesisResult,
+    automationAccessAllowed,
+  } = params;
+
+  const mode = permissionConfig.autonomyMode || 'LIMITED_ACCESS';
+  const reasons: string[] = [];
+
+  // Check 1: Emergency Outbound Pause (Overrides all modes)
+  if (permissionConfig.outboundPaused) {
+    return {
+      mode,
+      eligibleForAutoSend: false,
+      requiresHumanApproval: true,
+      blockedAtExecutionTime: false,
+      reasons: ['Emergency outbound pause is active: all customer responses require human approval.'],
+      suggestedQueueStatus: 'READY_FOR_REVIEW',
+    };
+  }
+
+  // Check 2: Restricted Mode
+  if (mode === 'RESTRICTED_MODE') {
+    if (permissionEvaluation.decision === 'BLOCKED') {
+      return {
+        mode,
+        eligibleForAutoSend: false,
+        requiresHumanApproval: true,
+        blockedAtExecutionTime: true,
+        reasons: ['Restricted Mode active: Disallowed action or inquiry blocked at execution boundary.'],
+        suggestedQueueStatus: 'READY_FOR_REVIEW',
+      };
+    }
+    return {
+      mode,
+      eligibleForAutoSend: false,
+      requiresHumanApproval: true,
+      blockedAtExecutionTime: false,
+      reasons: ['Restricted Mode active: Outbound communication requires explicit human authorization.'],
+      suggestedQueueStatus: 'READY_FOR_REVIEW',
+    };
+  }
+
+  // Check 3: Approval Mode / Limited Access / No Autonomous Access (Default Operational Baseline)
+  if (mode === 'APPROVAL_MODE' || mode === 'LIMITED_ACCESS' || mode === 'NO_AUTONOMOUS_ACCESS') {
+    return {
+      mode,
+      eligibleForAutoSend: false,
+      requiresHumanApproval: true,
+      blockedAtExecutionTime: false,
+      reasons: ['Approval Mode active: Inbound inquiry proposals are queued for human review.'],
+      suggestedQueueStatus: 'READY_FOR_REVIEW',
+    };
+  }
+
+  // Check 4: Auto Mode (Only if explicitly set to AUTO_MODE)
+  if (mode === 'AUTO_MODE') {
+    // Immediate pre-dispatch authorization check
+    if (!automationAccessAllowed) {
+      return {
+        mode,
+        eligibleForAutoSend: false,
+        requiresHumanApproval: true,
+        blockedAtExecutionTime: true,
+        reasons: ['Auto Mode dispatch blocked: Automation access is not authorized or is locked for this company.'],
+        suggestedQueueStatus: 'READY_FOR_REVIEW',
+      };
+    }
+
+    if (permissionEvaluation.decision !== 'SAFE_AUTO_REPLY') {
+      reasons.push(`Permission decision is "${permissionEvaluation.decision}"; human approval required.`);
+    }
+
+    if (permissionEvaluation.riskLevel !== 'LOW') {
+      reasons.push(`Risk level is "${permissionEvaluation.riskLevel}"; elevated risk requires human approval.`);
+    }
+
+    if (universalSynthesisResult) {
+      if (!universalSynthesisResult.isFullyGrounded) {
+        reasons.push('Response is not 100% grounded in verified evidence; escalated to approval queue.');
+      }
+      if (!universalSynthesisResult.validationResult.isValid) {
+        reasons.push(`Response validation failed (${universalSynthesisResult.validationResult.issues.join(', ')}); escalated.`);
+      }
+      if (universalSynthesisResult.answerabilityReport.overallState !== 'ALL_ANSWERABLE') {
+        reasons.push(`Inquiry contains uncertain/unsupported questions (${universalSynthesisResult.answerabilityReport.overallState}); escalated to human review.`);
+      }
+      if (universalSynthesisResult.usedFallback) {
+        reasons.push(`Engine used heuristic fallback (${universalSynthesisResult.fallbackReason || 'fallback'}); human signoff required.`);
+      }
+    } else {
+      reasons.push('Universal Engine synthesis result missing; cannot auto-send.');
+    }
+
+    if (reasons.length > 0) {
+      return {
+        mode,
+        eligibleForAutoSend: false,
+        requiresHumanApproval: true,
+        blockedAtExecutionTime: false,
+        reasons,
+        suggestedQueueStatus: 'READY_FOR_REVIEW',
+      };
+    }
+
+    return {
+      mode,
+      eligibleForAutoSend: true,
+      requiresHumanApproval: true,
+      blockedAtExecutionTime: false,
+      reasons: ['In controlled evaluation Auto Mode is eligible, but the current production release requires human operator authorization before sending.'],
+      suggestedQueueStatus: 'READY_FOR_REVIEW',
+    };
+  }
+
+  return {
+    mode,
+    eligibleForAutoSend: false,
+    requiresHumanApproval: true,
+    blockedAtExecutionTime: false,
+    reasons: ['Default approval requirement.'],
+    suggestedQueueStatus: 'READY_FOR_REVIEW',
+  };
+}

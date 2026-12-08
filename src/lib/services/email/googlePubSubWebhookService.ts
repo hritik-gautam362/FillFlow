@@ -1,13 +1,9 @@
 import { prisma } from '@/lib/prisma';
 import { AutomationType, ConnectionStatus, Prisma } from '@prisma/client';
 import { requireAutomationAccess } from '@/lib/services/automationAccessService';
+import { getCompanyGmailCutoffDate } from '@/lib/services/automationConnectionService';
 import { getGoogleProviderForCompany } from '@/lib/services/email/emailProviderFactory';
-import {
-  processInboundEmail,
-  isEmailIdInMemory,
-  isMessageAlreadyProcessed,
-  extractEmailAddress,
-} from '@/lib/services/email/emailInboundService';
+import { syncGmailCandidateMessagesFIFO } from '@/lib/services/email/gmailSyncService';
 
 export interface PubSubPayload {
   message?: {
@@ -165,12 +161,35 @@ export async function handleGooglePubSubWebhook(params: {
     try {
       provider = await getGoogleProviderForCompany(companyId);
     } catch (provErr) {
-      console.error(`[Google Pub/Sub Webhook] Failed to initialize provider for company ${companyId}:`, (provErr as Error).message);
+      const errMsg = (provErr as Error).message || '';
+      console.error(`[Google Pub/Sub Webhook] Failed to initialize provider for company ${companyId}:`, errMsg);
+      const isPermanentAuthFailure = errMsg.includes('invalid_grant') || errMsg.includes('REVOKED') || errMsg.includes('revoked');
+      if (isPermanentAuthFailure) {
+        return {
+          statusCode: 200,
+          responseBody: { success: false, error: 'Provider authorization permanently revoked' },
+        };
+      }
       return {
-        statusCode: 200,
-        responseBody: { success: true, error: 'Provider initialization failed' },
+        statusCode: 503,
+        responseBody: { success: false, error: `Provider initialization failed: ${errMsg}` },
       };
     }
+
+    // 6. Verify Gmail connection cutoff timestamp exists (fail-closed if unknown)
+    const cutoffDate = await getCompanyGmailCutoffDate(companyId);
+    if (!cutoffDate) {
+      console.warn(`[Google Pub/Sub Webhook] Pausing webhook sync: Gmail connection cutoff is unknown for company ${companyId}.`);
+      return {
+        statusCode: 200,
+        responseBody: {
+          success: false,
+          status: 'connection_cutoff_unknown',
+          message: 'Gmail connection timestamp is unknown. Processing paused to prevent unverified historical ingestion.',
+        },
+      };
+    }
+    const cutoffUnixSeconds = Math.floor(cutoffDate.getTime() / 1000);
 
     const aggregateCounts = { total: 0, success: 0, duplicates: 0, skipped: 0 };
     let finalLatestHistoryId = incomingHistoryId || '1';
@@ -188,7 +207,8 @@ export async function handleGooglePubSubWebhook(params: {
         where: { id: connection.id },
       });
       const currentMeta = (freshConn?.metadata as Record<string, unknown>) || (connection.metadata as Record<string, unknown>) || {};
-      const previousHistoryId = currentMeta.historyId as string | undefined;
+      const previousHistoryId = (currentMeta.lastHistoryId as string) || (currentMeta.historyId as string) || undefined;
+      const initialHistoryId = (currentMeta.initialHistoryId as string) || (currentMeta.historyBaseline as string) || previousHistoryId;
       const storedPageToken = currentMeta.historyPageToken as string | undefined;
       const storedPendingRetries = Array.isArray(currentMeta.pendingRetryMessageIds)
         ? (currentMeta.pendingRetryMessageIds as string[])
@@ -213,7 +233,14 @@ export async function handleGooglePubSubWebhook(params: {
             resolvedLatestHistoryId = previousHistoryId;
             pendingCompanySync.add(companyId);
           } else {
-            resolvedLatestHistoryId = historyRes.latestHistoryId || incomingHistoryId || previousHistoryId;
+            const candidates = [historyRes.latestHistoryId, incomingHistoryId, previousHistoryId].filter(Boolean) as string[];
+            resolvedLatestHistoryId = candidates.reduce((latest, current) => {
+              try {
+                return BigInt(current) > BigInt(latest) ? current : latest;
+              } catch {
+                return current > latest ? current : latest;
+              }
+            }, previousHistoryId);
             remainingPageToken = undefined;
           }
         } catch (histErr) {
@@ -226,7 +253,7 @@ export async function handleGooglePubSubWebhook(params: {
           if (is404) {
             isExpiredHistory = true;
             console.warn(
-              `[Google Pub/Sub Webhook] HistoryId ${previousHistoryId} expired for company ${companyId}. Performing safe recovery sync.`
+              `[Google Pub/Sub Webhook] HistoryId ${previousHistoryId} expired for company ${companyId}. Performing safe date-restricted recovery sync.`
             );
           } else {
             console.warn(`[Google Pub/Sub Webhook] History sync failed:`, (histErr as Error).message);
@@ -239,6 +266,7 @@ export async function handleGooglePubSubWebhook(params: {
       }
 
       // Safe Recovery for Expired HistoryId:
+      // STRICT RULE: Query is restricted by after:<cutoffUnixSeconds>. NEVER scans entire historical mailbox.
       if (isExpiredHistory) {
         try {
           if (provider.getProfile) {
@@ -251,7 +279,7 @@ export async function handleGooglePubSubWebhook(params: {
           const accessToken = await provider.getValidAccessToken();
           if (!accessToken.startsWith('sim-')) {
             const safeQuery = encodeURIComponent(
-              'in:inbox is:unread -category:promotions -category:social -category:updates -category:forums -from:me -is:spam -is:trash'
+              `in:inbox is:unread -category:promotions -category:social -category:updates -category:forums -from:me -is:spam -is:trash after:${cutoffUnixSeconds}`
             );
             const listRes = await fetch(
               `https://gmail.googleapis.com/gmail/v1/users/me/messages?q=${safeQuery}&maxResults=10`,
@@ -273,51 +301,40 @@ export async function handleGooglePubSubWebhook(params: {
         }
       }
 
-      // 8. Process each incoming message through AI Discovery Pipeline
-      const failedMessageIds: string[] = [];
+      // 8. Process candidates strictly FIFO (oldest internalDate first) via shared queue pipeline
+      const batchResult = await syncGmailCandidateMessagesFIFO({
+        companyId,
+        candidateMessageIds: messageIdsToProcess,
+        cutoffDate,
+        provider,
+        ownMailboxEmail: normalizedEmail,
+        logPrefix: '[Google Pub/Sub Webhook]',
+      });
 
-      for (const msgId of messageIdsToProcess) {
-        aggregateCounts.total++;
-        try {
-          if (isEmailIdInMemory(msgId)) {
-            aggregateCounts.duplicates++;
-            continue;
-          }
-
-          const alreadyProcessed = await isMessageAlreadyProcessed(msgId, msgId, companyId, provider);
-          if (alreadyProcessed) {
-            aggregateCounts.duplicates++;
-            continue;
-          }
-
-          const parsedEmail = await provider.fetchMessage(msgId);
-
-          // Skip self-sent outbound messages
-          const cleanSender = extractEmailAddress(parsedEmail.sender);
-          if (cleanSender === normalizedEmail) {
-            aggregateCounts.skipped++;
-            continue;
-          }
-
-          // Scope explicit companyId in parsed email metadata
-          parsedEmail.metadata = {
-            ...(parsedEmail.metadata || {}),
-            companyId,
-          };
-
-          const result = await processInboundEmail(parsedEmail, provider);
-          if (result.success) {
-            aggregateCounts.success++;
-          } else if (result.status === 'error') {
-            failedMessageIds.push(msgId);
-          }
-        } catch (msgErr) {
-          console.error(`[Google Pub/Sub Webhook] Error processing message ${msgId}:`, (msgErr as Error).message);
-          failedMessageIds.push(msgId);
-        }
-      }
+      const failedMessageIds = batchResult.failedMessageIds;
+      aggregateCounts.total += batchResult.counts.total;
+      aggregateCounts.success += batchResult.counts.success;
+      aggregateCounts.duplicates += batchResult.counts.duplicates;
+      aggregateCounts.skipped += batchResult.counts.skipped;
 
       finalLatestHistoryId = resolvedLatestHistoryId;
+
+      // Diagnostic logging with separate counters
+      console.log(
+        '[Gmail Discovery Diagnostics]',
+        JSON.stringify({
+          companyId,
+          historyBaseline: initialHistoryId || 'unknown',
+          currentHistoryCursor: resolvedLatestHistoryId || previousHistoryId || 'unknown',
+          connectionCutoff: cutoffDate.toISOString(),
+          emailsDiscovered: batchResult.emailsDiscovered,
+          emailsEligiblePostCutoff: batchResult.emailsEligiblePostCutoff,
+          historicalEmailsRejected: batchResult.historicalEmailsRejected,
+          emailsEnqueued: batchResult.emailsEnqueued,
+          emailsAnalyzed: batchResult.emailsAnalyzed,
+          approvalItemsGenerated: batchResult.approvalItemsGenerated,
+        })
+      );
 
       // 9. Persist newest historyId safely only when history sync succeeded
       if (resolvedLatestHistoryId && (historyFetchSucceeded || isExpiredHistory)) {
@@ -343,6 +360,7 @@ export async function handleGooglePubSubWebhook(params: {
               metadata: {
                 ...freshMeta,
                 historyId: resolvedLatestHistoryId,
+                lastHistoryId: resolvedLatestHistoryId,
                 historyPageToken: remainingPageToken || null,
                 pendingRetryMessageIds: mergedPendingRetries,
                 lastSyncedAt: new Date().toISOString(),
@@ -350,7 +368,15 @@ export async function handleGooglePubSubWebhook(params: {
             },
           });
         } catch (dbErr) {
-          console.warn('[Google Pub/Sub Webhook] Non-critical historyId update error:', (dbErr as Error).message);
+          console.error('[Google Pub/Sub Webhook] Critical history checkpoint persistence failure:', (dbErr as Error).message);
+          return {
+            statusCode: 503,
+            responseBody: {
+              success: false,
+              error: `Database failure persisting history checkpoint: ${(dbErr as Error).message}`,
+              companyId,
+            },
+          };
         }
       }
 
@@ -368,6 +394,16 @@ export async function handleGooglePubSubWebhook(params: {
         companyId,
         stats: aggregateCounts,
         latestHistoryId: finalLatestHistoryId,
+      },
+    };
+  } catch (syncErr) {
+    console.error(`[Google Pub/Sub Webhook] Transient sync failure for company ${companyId}:`, (syncErr as Error).message);
+    return {
+      statusCode: 503,
+      responseBody: {
+        success: false,
+        error: `Transient synchronization failure: ${(syncErr as Error).message}`,
+        companyId,
       },
     };
   } finally {

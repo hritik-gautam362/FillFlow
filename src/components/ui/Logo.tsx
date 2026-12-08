@@ -75,8 +75,8 @@ export function Logo({
 
   const content = (
     <div className={`inline-flex items-center gap-3 ${className}`}>
-      {/* Logo Image Container with matching dark navy background */}
-      <div className="relative flex items-center justify-center shrink-0 rounded-lg overflow-hidden bg-[#152644] group-hover:scale-[1.02] transition-transform duration-200">
+      {/* Logo Image Container with seamless dark aesthetic */}
+      <div className="relative flex items-center justify-center shrink-0 rounded-lg overflow-hidden group-hover:scale-[1.02] transition-transform duration-200">
         {variant === 'full' && (
           <Image
             src="/images/fillflow-logo.png"
@@ -84,7 +84,7 @@ export function Logo({
             width={width}
             height={height}
             priority={priority}
-            className="object-contain block"
+            className="object-contain block drop-shadow-[0_2px_8px_rgba(99,102,241,0.2)]"
             style={{ height: `${height}px`, width: 'auto' }}
           />
         )}
@@ -96,7 +96,7 @@ export function Logo({
             width={iconSize}
             height={iconSize}
             priority={priority}
-            className="object-contain block rounded-lg"
+            className="object-contain block rounded-lg shadow-md shadow-indigo-950/40"
             style={{ height: `${iconSize}px`, width: `${iconSize}px` }}
           />
         )}
@@ -123,7 +123,7 @@ export function Logo({
                 width={width}
                 height={height}
                 priority={priority}
-                className="object-contain block"
+                className="object-contain block drop-shadow-[0_2px_8px_rgba(99,102,241,0.2)]"
                 style={{ height: `${height}px`, width: 'auto' }}
               />
             </div>
@@ -131,24 +131,23 @@ export function Logo({
         )}
       </div>
 
-      {/* Optional Metadata (Company Badge, Subtitle, Guided Badge) */}
+      {/* Optional Metadata (Company Badge, Subtitle with Divider, Guided Badge) */}
       {(companyName || subtitle || badgeText) && (
-        <div className="flex flex-col justify-center">
-          <div className="flex items-center gap-2">
-            {companyName && (
-              <span className="py-0.5 px-2 text-[10px] font-medium text-purple-300 bg-purple-900/40 border border-purple-500/30 rounded-full max-w-[140px] truncate">
-                {companyName}
-              </span>
-            )}
-            {badgeText && (
-              <span className="text-xs px-2 py-0.5 rounded-full bg-indigo-500/10 text-indigo-400 border border-indigo-500/20 font-medium">
-                {badgeText}
-              </span>
-            )}
-          </div>
+        <div className="flex items-center gap-2.5">
           {subtitle && (
-            <span className="text-[10px] text-slate-400 hidden md:block tracking-normal">
-              {subtitle}
+            <div className="hidden lg:flex items-center gap-2.5 text-xs text-slate-400 font-normal">
+              <span className="text-slate-600 font-light text-sm">|</span>
+              <span className="text-slate-400/90 whitespace-nowrap">{subtitle}</span>
+            </div>
+          )}
+          {companyName && (
+            <span className="py-0.5 px-2.5 text-[11px] font-medium text-purple-300 bg-purple-950/60 border border-purple-500/30 rounded-full max-w-[140px] truncate shadow-sm">
+              {companyName}
+            </span>
+          )}
+          {badgeText && (
+            <span className="text-xs px-2.5 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/25 font-medium shadow-sm">
+              {badgeText}
             </span>
           )}
         </div>

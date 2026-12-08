@@ -17,7 +17,19 @@ export type AIPermissionLevel =
 
 export type AIAutonomyMode =
   | 'LIMITED_ACCESS'
-  | 'NO_AUTONOMOUS_ACCESS';
+  | 'NO_AUTONOMOUS_ACCESS'
+  | 'APPROVAL_MODE'
+  | 'AUTO_MODE'
+  | 'RESTRICTED_MODE';
+
+export interface ApprovalModeEligibilityResult {
+  mode: AIAutonomyMode;
+  eligibleForAutoSend: boolean;
+  requiresHumanApproval: boolean;
+  blockedAtExecutionTime: boolean;
+  reasons: string[];
+  suggestedQueueStatus: 'READY_FOR_REVIEW' | 'AUTO_APPROVED' | 'BLOCKED';
+}
 
 export interface CompanyTopicPolicies {
   // General (Default: AUTO)
@@ -58,12 +70,15 @@ export type CompanyKnowledgeCategory =
   | 'company'
   | 'services'
   | 'technologies'
+  | 'pricing'
   | 'pricing_rules'
+  | 'policies'
   | 'commercial_policies'
   | 'commercial'
   | 'partnerships'
   | 'communication_preferences'
   | 'communication'
+  | 'faq'
   | 'delivery_policies'
   | 'custom_instructions';
 
@@ -75,7 +90,7 @@ export interface CompanyKnowledgeItem {
   content: string;
   verified: boolean;
   status?: 'VERIFIED' | 'PENDING_REVIEW' | 'UNVERIFIED';
-  source: 'COMPANY' | 'AI_SUGGESTION';
+  source?: 'COMPANY' | 'AI_SUGGESTION' | 'MANUAL' | 'DOCUMENT' | 'CHAT' | string;
   createdAt: string;
   updatedAt: string;
   verifiedAt?: string;

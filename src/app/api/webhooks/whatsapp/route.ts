@@ -4,11 +4,11 @@ import { ChannelSource, LeadStatus } from '@prisma/client';
 import { getOrCreateDefaultCompany } from '@/lib/services/companyService';
 import { processDiscoveryMessage } from '@/lib/services/aiDiscoveryService';
 import { requireAutomationAccess, AutomationType } from '@/lib/services/automationAccessService';
+import { createApprovalItem } from '@/lib/services/aiApprovalService';
 import {
   validateWhatsAppSignature,
   verifyWhatsAppWebhookToken,
   parseWhatsAppWebhookPayload,
-  sendWhatsAppTextMessage,
 } from '@/lib/whatsapp';
 
 // Fast in-memory deduplication cache for recent WhatsApp message IDs
@@ -86,11 +86,7 @@ export async function POST(request: NextRequest) {
     for (const msg of inboundMessages) {
       // Handle non-text messages gracefully (images, audio, documents)
       if (msg.type !== 'text' || !msg.text || msg.text.trim() === '') {
-        console.log(`[WhatsApp Webhook] Received unsupported message type '${msg.type}' from ${msg.from}`);
-        await sendWhatsAppTextMessage(
-          msg.from,
-          "Thank you for reaching out! We received your attachment, but please describe your software requirements in text so our AI can prepare your project brief."
-        );
+        console.log(`[WhatsApp Webhook] Received unsupported message type '${msg.type}' from ${msg.from}. Zero unapproved outbound dispatch.`);
         continue;
       }
 
@@ -102,7 +98,7 @@ export async function POST(request: NextRequest) {
         continue;
       }
 
-      // Check database for duplicate message ID
+      // Check database for duplicate message ID in ChatMessage
       const existingChatMessage = await prisma.chatMessage.findFirst({
         where: {
           extractedDataSnapshot: {
@@ -114,7 +110,20 @@ export async function POST(request: NextRequest) {
 
       if (existingChatMessage) {
         recordIdInMemoryCache(msg.messageId);
-        console.log(`[WhatsApp Webhook] Idempotency hit (DB): Message ${msg.messageId} already recorded.`);
+        console.log(`[WhatsApp Webhook] Idempotency hit (DB ChatMessage): Message ${msg.messageId} already recorded.`);
+        continue;
+      }
+
+      // Check database for existing approval item for this WhatsApp message ID
+      const existingApprovalItem = await prisma.aiApprovalItem.findFirst({
+        where: {
+          inboundMessageId: msg.messageId,
+        },
+      });
+
+      if (existingApprovalItem) {
+        recordIdInMemoryCache(msg.messageId);
+        console.log(`[WhatsApp Webhook] Idempotency hit (DB ApprovalItem): Message ${msg.messageId} already in approval queue.`);
         continue;
       }
 
@@ -167,8 +176,32 @@ export async function POST(request: NextRequest) {
         whatsappMessageId: msg.messageId,
       });
 
-      // 8. Send AI Response back to user via WhatsApp Cloud API
-      await sendWhatsAppTextMessage(msg.from, discoveryResult.reply);
+      // 8. Route into Existing Approval Queue (Zero unapproved outbound dispatch)
+      const escalationReasons = discoveryResult.universalSynthesisResult?.reasonsForEscalation || [];
+      const whyApproval = escalationReasons.length > 0
+        ? escalationReasons
+        : ['WhatsApp customer inquiry queued for human review before dispatch'];
+
+      const approvalItem = await createApprovalItem({
+        companyId: targetCompanyId,
+        leadId: lead.id,
+        inboundMessageId: msg.messageId,
+        customerName: msg.senderName || lead.clientName || 'WhatsApp Client',
+        customerEmail: normalizedPhone,
+        customerCompanyName: lead.companyName || undefined,
+        subject: `WhatsApp Inquiry from ${msg.senderName || normalizedPhone}`,
+        latestCustomerMessage: trimmedText,
+        intent: discoveryResult.structuredContext?.state?.currentIntent || 'general_inquiry',
+        riskLevel: discoveryResult.permissionEvaluation?.riskLevel || 'LOW',
+        permissionDecision: discoveryResult.universalSynthesisResult?.permissionDecision || 'NEEDS_APPROVAL',
+        restrictedTopics: discoveryResult.permissionEvaluation?.restrictedTopics || [],
+        whyApprovalRequired: whyApproval,
+        baseDraft: discoveryResult.reply,
+        variations: discoveryResult.universalSynthesisResult?.variations,
+        holdingResponseSent: false,
+      });
+
+      console.log(`[WhatsApp Webhook] Inbound inquiry routed to approval queue: approvalItemId=${approvalItem.id}, leadId=${lead.id}, messageId=${msg.messageId}`);
     }
 
     return new Response('EVENT_RECEIVED', { status: 200 });

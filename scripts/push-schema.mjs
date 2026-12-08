@@ -337,6 +337,32 @@ async function pushSchema() {
   )`;
   console.log('  ✅ BusinessHours');
 
+  // AiRegenerationOperation table (Phase 2.3.1 Gate 2)
+  await sql`CREATE TABLE IF NOT EXISTS "AiRegenerationOperation" (
+    "id"                     TEXT NOT NULL DEFAULT gen_random_uuid()::text,
+    "companyId"              TEXT NOT NULL,
+    "approvalItemIdSnapshot" TEXT NOT NULL,
+    "approvalItemId"         TEXT,
+    "regenerationKey"        TEXT NOT NULL,
+    "requestHash"            TEXT NOT NULL,
+    "status"                 TEXT NOT NULL DEFAULT 'PENDING',
+    "leaseExpiresAt"         TIMESTAMP(3),
+    "leaseGeneration"        BIGINT NOT NULL DEFAULT 0,
+    "ownerToken"             TEXT,
+    "baseDraftHash"          TEXT NOT NULL,
+    "resultDraftHash"        TEXT,
+    "resultDraftText"        TEXT,
+    "attemptCount"           INTEGER NOT NULL DEFAULT 0,
+    "errorClass"             TEXT,
+    "errorMessage"           TEXT,
+    "startedAt"              TIMESTAMP(3),
+    "completedAt"            TIMESTAMP(3),
+    "createdAt"              TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt"              TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "AiRegenerationOperation_pkey" PRIMARY KEY ("id")
+  )`;
+  console.log('  ✅ AiRegenerationOperation');
+
   console.log('\n📦 Creating indexes and constraints...');
 
   // Unique constraint on User.email
@@ -358,6 +384,84 @@ async function pushSchema() {
   await sql`DO $$ BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'AutomationConnection_companyId_automationType_key') THEN
       ALTER TABLE "AutomationConnection" ADD CONSTRAINT "AutomationConnection_companyId_automationType_key" UNIQUE ("companyId", "automationType");
+    END IF;
+  END $$`;
+
+  // Unique constraint on AutomationConnection (id, companyId) for Phase 2.3.1 tenant-isolated relations
+  await sql`DO $$ 
+  DECLARE
+    v_con record;
+  BEGIN
+    -- Query exact constraint definition from PostgreSQL catalogs: pg_constraint, pg_class, pg_namespace, pg_attribute, and conkey
+    SELECT
+      c.conname,
+      n.nspname AS schema_name,
+      cl.relname AS table_name,
+      c.contype,
+      ARRAY(
+        SELECT a.attname::text
+        FROM unnest(c.conkey) WITH ORDINALITY AS u(attnum, ord)
+        JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = u.attnum
+        ORDER BY u.ord
+      ) AS column_names
+    INTO v_con
+    FROM pg_constraint c
+    JOIN pg_class cl ON cl.oid = c.conrelid
+    JOIN pg_namespace n ON n.oid = cl.relnamespace
+    WHERE c.conname = 'AutomationConnection_id_companyId_key';
+
+    IF FOUND THEN
+      -- Rule 1 & Rule 3: If correct constraint exists (public.AutomationConnection UNIQUE (id, companyId)), exit safely.
+      -- If name exists with incorrect definition or on another table, fail clearly.
+      IF v_con.schema_name <> 'public'
+         OR v_con.table_name <> 'AutomationConnection'
+         OR v_con.contype <> 'u'
+         OR v_con.column_names <> ARRAY['id', 'companyId']::text[]
+      THEN
+        RAISE EXCEPTION 'Constraint "AutomationConnection_id_companyId_key" exists with invalid definition: schema=%, table=%, type=%, columns=%',
+          v_con.schema_name, v_con.table_name, v_con.contype, v_con.column_names;
+      END IF;
+    ELSE
+      -- Rule 2: If it does not exist, verify table exists in public schema and create it
+      IF NOT EXISTS (
+        SELECT 1
+        FROM pg_class cl
+        JOIN pg_namespace n ON n.oid = cl.relnamespace
+        WHERE n.nspname = 'public' AND cl.relname = 'AutomationConnection'
+      ) THEN
+        RAISE EXCEPTION 'Table "public"."AutomationConnection" does not exist when attempting to add constraint "AutomationConnection_id_companyId_key"';
+      END IF;
+
+      ALTER TABLE "AutomationConnection"
+        ADD CONSTRAINT "AutomationConnection_id_companyId_key"
+        UNIQUE ("id", "companyId");
+
+      -- Rule 4: After creation, verify exact definition again
+      SELECT
+        c.conname,
+        n.nspname AS schema_name,
+        cl.relname AS table_name,
+        c.contype,
+        ARRAY(
+          SELECT a.attname::text
+          FROM unnest(c.conkey) WITH ORDINALITY AS u(attnum, ord)
+          JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = u.attnum
+          ORDER BY u.ord
+        ) AS column_names
+      INTO v_con
+      FROM pg_constraint c
+      JOIN pg_class cl ON cl.oid = c.conrelid
+      JOIN pg_namespace n ON n.oid = cl.relnamespace
+      WHERE c.conname = 'AutomationConnection_id_companyId_key';
+
+      IF NOT FOUND
+         OR v_con.schema_name <> 'public'
+         OR v_con.table_name <> 'AutomationConnection'
+         OR v_con.contype <> 'u'
+         OR v_con.column_names <> ARRAY['id', 'companyId']::text[]
+      THEN
+        RAISE EXCEPTION 'Constraint verification failed immediately after creation on "AutomationConnection_id_companyId_key"';
+      END IF;
     END IF;
   END $$`;
 
@@ -487,6 +591,111 @@ async function pushSchema() {
   await sql`CREATE INDEX IF NOT EXISTS "CompanyCommunicationSettings_companyId_idx" ON "CompanyCommunicationSettings"("companyId")`;
   await sql`CREATE UNIQUE INDEX IF NOT EXISTS "BusinessHours_companyId_key" ON "BusinessHours"("companyId")`;
   await sql`CREATE INDEX IF NOT EXISTS "BusinessHours_companyId_idx" ON "BusinessHours"("companyId")`;
+
+  // Foreign keys and constraints for AiRegenerationOperation (Phase 2.3.1 Gate 2)
+  await sql`DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'AiRegenerationOperation_companyId_fkey') THEN
+      ALTER TABLE "AiRegenerationOperation" ADD CONSTRAINT "AiRegenerationOperation_companyId_fkey"
+        FOREIGN KEY ("companyId") REFERENCES "Company"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+    END IF;
+  END $$`;
+
+  await sql`DO $$ BEGIN
+    IF EXISTS (
+      SELECT 1 FROM pg_class cl JOIN pg_namespace n ON n.oid = cl.relnamespace
+      WHERE n.nspname = 'public' AND cl.relname = 'AiApprovalItem'
+    ) AND NOT EXISTS (
+      SELECT 1 FROM pg_constraint WHERE conname = 'AiRegenerationOperation_approvalItemId_companyId_fkey'
+    ) THEN
+      ALTER TABLE "AiRegenerationOperation" ADD CONSTRAINT "AiRegenerationOperation_approvalItemId_companyId_fkey"
+        FOREIGN KEY ("approvalItemId", "companyId") REFERENCES "AiApprovalItem"("id", "companyId") ON DELETE SET NULL ("approvalItemId") ON UPDATE CASCADE;
+    END IF;
+  END $$`;
+
+  await sql`DO $$ 
+  DECLARE
+    v_con record;
+  BEGIN
+    SELECT
+      c.conname, n.nspname AS schema_name, cl.relname AS table_name, c.contype,
+      ARRAY(
+        SELECT a.attname::text
+        FROM unnest(c.conkey) WITH ORDINALITY AS u(attnum, ord)
+        JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = u.attnum
+        ORDER BY u.ord
+      ) AS column_names
+    INTO v_con
+    FROM pg_constraint c
+    JOIN pg_class cl ON cl.oid = c.conrelid
+    JOIN pg_namespace n ON n.oid = cl.relnamespace
+    WHERE c.conname = 'AiRegenerationOperation_companyId_approvalItemIdSnapshot_regenerationKey_key'
+       OR c.conname = SUBSTRING('AiRegenerationOperation_companyId_approvalItemIdSnapshot_regenerationKey_key' FROM 1 FOR 63);
+
+    IF FOUND THEN
+      IF v_con.schema_name <> 'public'
+         OR v_con.table_name <> 'AiRegenerationOperation'
+         OR v_con.contype <> 'u'
+         OR v_con.column_names <> ARRAY['companyId', 'approvalItemIdSnapshot', 'regenerationKey']::text[]
+      THEN
+        RAISE EXCEPTION 'Constraint "AiRegenerationOperation_companyId_approvalItemIdSnapshot_rege" exists with invalid definition';
+      END IF;
+    ELSE
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_class cl JOIN pg_namespace n ON n.oid = cl.relnamespace
+        WHERE n.nspname = 'public' AND cl.relname = 'AiRegenerationOperation'
+      ) THEN
+        RAISE EXCEPTION 'Table "AiRegenerationOperation" does not exist';
+      END IF;
+
+      ALTER TABLE "AiRegenerationOperation"
+        ADD CONSTRAINT "AiRegenerationOperation_companyId_approvalItemIdSnapshot_rege"
+        UNIQUE ("companyId", "approvalItemIdSnapshot", "regenerationKey");
+    END IF;
+  END $$`;
+
+  await sql`DO $$ 
+  DECLARE
+    v_con record;
+  BEGIN
+    SELECT
+      c.conname, n.nspname AS schema_name, cl.relname AS table_name, c.contype,
+      ARRAY(
+        SELECT a.attname::text
+        FROM unnest(c.conkey) WITH ORDINALITY AS u(attnum, ord)
+        JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = u.attnum
+        ORDER BY u.ord
+      ) AS column_names
+    INTO v_con
+    FROM pg_constraint c
+    JOIN pg_class cl ON cl.oid = c.conrelid
+    JOIN pg_namespace n ON n.oid = cl.relnamespace
+    WHERE c.conname = 'AiRegenerationOperation_id_companyId_key';
+
+    IF FOUND THEN
+      IF v_con.schema_name <> 'public'
+         OR v_con.table_name <> 'AiRegenerationOperation'
+         OR v_con.contype <> 'u'
+         OR v_con.column_names <> ARRAY['id', 'companyId']::text[]
+      THEN
+        RAISE EXCEPTION 'Constraint "AiRegenerationOperation_id_companyId_key" exists with invalid definition';
+      END IF;
+    ELSE
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_class cl JOIN pg_namespace n ON n.oid = cl.relnamespace
+        WHERE n.nspname = 'public' AND cl.relname = 'AiRegenerationOperation'
+      ) THEN
+        RAISE EXCEPTION 'Table "AiRegenerationOperation" does not exist';
+      END IF;
+
+      ALTER TABLE "AiRegenerationOperation"
+        ADD CONSTRAINT "AiRegenerationOperation_id_companyId_key"
+        UNIQUE ("id", "companyId");
+    END IF;
+  END $$`;
+
+  await sql`CREATE INDEX IF NOT EXISTS "AiRegenerationOperation_companyId_status_idx" ON "AiRegenerationOperation"("companyId", "status")`;
+  await sql`CREATE INDEX IF NOT EXISTS "AiRegenerationOperation_approvalItemIdSnapshot_status_idx" ON "AiRegenerationOperation"("approvalItemIdSnapshot", "status")`;
+  await sql`CREATE INDEX IF NOT EXISTS "AiRegenerationOperation_leaseExpiresAt_idx" ON "AiRegenerationOperation"("leaseExpiresAt")`;
 
   console.log('  ✅ All indexes and foreign keys created');
 

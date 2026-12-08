@@ -25,6 +25,9 @@ import {
   RefreshCw,
   LogOut,
   Lock,
+  Globe,
+  MessageSquare,
+  Key,
 } from 'lucide-react';
 
 interface CompanyProfile {
@@ -97,7 +100,7 @@ const STEP_METADATA = [
   { step: 3, title: 'Hours & Communication', icon: Clock, short: 'Preferences' },
   { step: 4, title: 'Teach FillFlow', icon: BookOpen, short: 'Knowledge' },
   { step: 5, title: 'AI Safety & Permissions', icon: ShieldCheck, short: 'Safety' },
-  { step: 6, title: 'Connect Gmail', icon: Mail, short: 'Integrations' },
+  { step: 6, title: 'Integrations Setup', icon: Mail, short: 'Integrations' },
   { step: 7, title: 'Review & Finish', icon: CheckCircle2, short: 'Review' },
 ];
 
@@ -118,6 +121,7 @@ function OnboardingWizard() {
   // Step 2: Company Profile state
   const [profileName, setProfileName] = React.useState('');
   const [profileIndustry, setProfileIndustry] = React.useState('');
+  const [profileDescription, setProfileDescription] = React.useState('');
   const [profileWebsite, setProfileWebsite] = React.useState('');
   const [profilePhone, setProfilePhone] = React.useState('');
   const [profileAddress, setProfileAddress] = React.useState('');
@@ -144,10 +148,83 @@ function OnboardingWizard() {
   const [autonomyMode, setAutonomyMode] = React.useState<'LIMITED_ACCESS' | 'NO_AUTONOMOUS_ACCESS'>('LIMITED_ACCESS');
   const [, setTopicPermissions] = React.useState<Record<string, PermissionTopicConfig>>({});
 
-  // Step 6: Gmail Connection
+  // Step 6: Integration-Level Permissions & Connection state
+  const [automations, setAutomations] = React.useState<
+    Record<
+      string,
+      {
+        automationType: 'web' | 'whatsapp' | 'email';
+        enabled: boolean;
+        permissionStatus: 'NOT_AUTHORIZED' | 'PENDING_APPROVAL' | 'APPROVED' | 'DISABLED';
+        activatedAt: string | null;
+        expiresAt: string | null;
+      }
+    >
+  >({});
+  const [requestingType, setRequestingType] = React.useState<string | null>(null);
+  const [checkingIntegrations, setCheckingIntegrations] = React.useState(false);
   const [gmailStatus, setGmailStatus] = React.useState<string>('not_connected');
   const [gmailEmail, setGmailEmail] = React.useState<string | null>(null);
   const [checkingGmail, setCheckingGmail] = React.useState(false);
+
+  // Refresh granular integration permissions from server
+  const refreshIntegrations = React.useCallback(async (companyIdOverride?: string) => {
+    const cId = companyIdOverride || company?.id;
+    if (!cId) return;
+
+    setCheckingIntegrations(true);
+    try {
+      const res = await fetch(`/api/companies/${cId}/automations?t=${Date.now()}`);
+      if (res.ok) {
+        const json = await res.json();
+        if (json.success && Array.isArray(json.data)) {
+          const map: Record<string, {
+            automationType: 'web' | 'whatsapp' | 'email';
+            enabled: boolean;
+            permissionStatus: 'NOT_AUTHORIZED' | 'PENDING_APPROVAL' | 'APPROVED' | 'DISABLED';
+            activatedAt: string | null;
+            expiresAt: string | null;
+          }> = {};
+          for (const item of json.data) {
+            map[item.automationType] = item;
+          }
+          setAutomations(map);
+        }
+      }
+    } catch {
+      // Ignore network hiccup
+    } finally {
+      setCheckingIntegrations(false);
+    }
+  }, [company?.id]);
+
+  // Request authorization from platform administrator for a specific integration
+  const handleRequestApproval = async (type: 'web' | 'whatsapp' | 'email') => {
+    if (!company?.id) return;
+    setRequestingType(type);
+    setError(null);
+    setSuccessNotice(null);
+
+    try {
+      const res = await fetch(`/api/companies/${company.id}/automations/request`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type }),
+      });
+
+      const json = await res.json();
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || 'Failed to submit authorization request.');
+      }
+
+      setSuccessNotice(`Authorization request for ${type} submitted to platform administrator.`);
+      await refreshIntegrations(company.id);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to request authorization.');
+    } finally {
+      setRequestingType(null);
+    }
+  };
 
   // Refresh Gmail connection state
   const refreshGmailStatus = React.useCallback(async (companyIdOverride?: string) => {
@@ -232,6 +309,7 @@ function OnboardingWizard() {
             setCommDelay(comp.communicationSettings.responseDelay || 'immediate');
             setCommSignature(comp.communicationSettings.signature || '');
             setCommSignatureEnabled(Boolean(comp.communicationSettings.signatureEnabled));
+            setProfileDescription(comp.communicationSettings.customGuidelines || '');
           }
         }
       }
@@ -255,7 +333,8 @@ function OnboardingWizard() {
         }
       }
 
-      // 5. Fetch Gmail Connection Status
+      // 5. Fetch Integration Authorization & Connection Status
+      await refreshIntegrations(activeCompany.id);
       await refreshGmailStatus(activeCompany.id);
 
       // Handle OAuth return query params
@@ -272,7 +351,7 @@ function OnboardingWizard() {
     } finally {
       setLoading(false);
     }
-  }, [router, searchParams, refreshGmailStatus]);
+  }, [router, searchParams, refreshIntegrations, refreshGmailStatus]);
 
   React.useEffect(() => {
     loadWorkspaceData();
@@ -314,6 +393,10 @@ function OnboardingWizard() {
       setError('Industry is required.');
       return;
     }
+    if (!profileDescription.trim() && !profilePhone.trim() && !profileWebsite.trim() && !profileAddress.trim()) {
+      setError('Please provide a Company Description or at least one support contact detail (website, phone, or address).');
+      return;
+    }
 
     setSavingStep(true);
     setError(null);
@@ -332,6 +415,13 @@ function OnboardingWizard() {
           state: profileState.trim() || null,
           country: profileCountry.trim() || null,
           timezone: profileTimezone.trim() || null,
+          communicationSettings: {
+            tone: commTone,
+            responseDelay: commDelay,
+            signature: commSignature.trim() || null,
+            signatureEnabled: commSignatureEnabled,
+            customGuidelines: profileDescription.trim() || null,
+          },
           onboardingStep: 3,
         }),
       });
@@ -481,14 +571,50 @@ function OnboardingWizard() {
   // Step 6: Connect Gmail
   const handleConnectGmail = () => {
     if (!company?.id) return;
+    const emailAuth = automations['email'];
+    if (!emailAuth || emailAuth.permissionStatus !== 'APPROVED') {
+      setError('Gmail integration is not authorized by a platform administrator. Please request authorization first.');
+      return;
+    }
     window.location.href = `/api/integrations/google/start?companyId=${encodeURIComponent(
       company.id
     )}&returnTo=/onboarding`;
   };
 
+  // Mandatory Company Dataset completeness evaluation before finishing setup
+  const datasetReadiness = React.useMemo(() => {
+    const prodCats = new Set(['services', 'service', 'products', 'product', 'packages', 'capabilities', 'company_capabilities', 'company', 'about', 'general', 'overview']);
+    const ruleCats = new Set(['pricing', 'pricing_rules', 'commercial', 'packages', 'plans', 'policies', 'policy', 'commercial_policies', 'delivery_policies', 'refunds', 'returns', 'shipping', 'terms', 'legal', 'communication', 'communication_preferences', 'custom_instructions', 'faq', 'faqs', 'support', 'customer_support', 'partnerships']);
+
+    const hasName = profileName.trim().length > 0;
+    const hasDescOrContact =
+      profileDescription.trim().length > 0 ||
+      knowledgeList.some((k) => ['company', 'about', 'general', 'overview'].includes((k.category || '').toLowerCase())) ||
+      (profileIndustry.trim().length > 0 && Boolean(profileWebsite.trim() || profilePhone.trim() || profileAddress.trim()));
+    const hasProducts = knowledgeList.some((k) => prodCats.has((k.category || '').toLowerCase()));
+    const hasPricingOrPolicies =
+      knowledgeList.some((k) => ruleCats.has((k.category || '').toLowerCase())) ||
+      profileDescription.trim().length > 0;
+
+    const missing: string[] = [];
+    if (!hasName) missing.push('Company Name (Step 2)');
+    if (!hasDescOrContact) missing.push('Company Description or Contact Details (Step 2)');
+    if (!hasProducts) missing.push('At least one Products & Services or Company Details entry (Step 4)');
+    if (!hasPricingOrPolicies) missing.push('At least one Pricing, Policies, or FAQ entry (Step 4)');
+
+    return {
+      isComplete: missing.length === 0,
+      missing,
+    };
+  }, [profileName, profileIndustry, profileDescription, profileWebsite, profilePhone, profileAddress, knowledgeList]);
+
   // Step 7: Finish Setup
   const handleFinishSetup = async () => {
     if (!company?.id) return;
+    if (!datasetReadiness.isComplete) {
+      setError(`Please complete mandatory company information before finishing setup: ${datasetReadiness.missing.join(', ')}.`);
+      return;
+    }
     setSavingStep(true);
     setError(null);
 
@@ -536,9 +662,9 @@ function OnboardingWizard() {
   }
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
+    <div className="min-h-screen bg-[#060913] ambient-bg text-slate-100 flex flex-col relative overflow-x-hidden">
       {/* Top Header */}
-      <header className="border-b border-[#1f375e] bg-[#152644]/95 backdrop-blur-md sticky top-0 z-50">
+      <header className="border-b border-white/[0.08] bg-[#090e1d]/90 backdrop-blur-2xl sticky top-0 z-50">
         <div className="max-w-5xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between">
           <Logo variant="full" size="md" href="/" badgeText="Guided Setup" />
 
@@ -550,9 +676,9 @@ function OnboardingWizard() {
               variant="outline"
               size="sm"
               onClick={handleLogout}
-              className="text-xs text-slate-400 hover:text-white border-slate-800"
+              className="text-xs text-slate-400 hover:text-white border-white/10 bg-white/[0.04] hover:bg-white/[0.08] rounded-xl"
             >
-              <LogOut className="h-3.5 w-3.5 mr-1" />
+              <LogOut className="h-3.5 w-3.5 mr-1.5" />
               Sign out
             </Button>
           </div>
@@ -564,16 +690,16 @@ function OnboardingWizard() {
         {/* Progress Bar & Steps Indicator */}
         <div className="mb-8">
           <div className="flex items-center justify-between text-xs text-slate-400 mb-2">
-            <span className="font-semibold text-slate-300">
+            <span className="font-semibold text-slate-200">
               Step {currentStep} of 7: {STEP_METADATA[currentStep - 1]?.title}
             </span>
-            <span>{Math.round((currentStep / 7) * 100)}% Completed</span>
+            <span className="font-mono text-purple-300">{Math.round((currentStep / 7) * 100)}% Completed</span>
           </div>
 
           {/* Progress bar track */}
-          <div className="w-full h-2 bg-slate-800 rounded-full overflow-hidden mb-6">
+          <div className="w-full h-2 bg-slate-800/80 rounded-full overflow-hidden mb-6">
             <div
-              className="h-full bg-gradient-to-r from-indigo-500 to-purple-500 transition-all duration-300"
+              className="h-full bg-gradient-to-r from-indigo-500 via-purple-500 to-cyan-400 transition-all duration-300 shadow-[0_0_12px_rgba(168,85,247,0.5)]"
               style={{ width: `${(currentStep / 7) * 100}%` }}
             />
           </div>
@@ -589,12 +715,12 @@ function OnboardingWizard() {
                 <button
                   key={m.step}
                   onClick={() => navigateToStep(m.step)}
-                  className={`flex items-center gap-1.5 p-2 rounded-lg text-xs font-medium border transition-all text-left ${
+                  className={`flex items-center gap-1.5 p-2 rounded-xl text-xs font-medium border transition-all text-left cursor-pointer ${
                     isCurrent
-                      ? 'border-indigo-500/50 bg-indigo-500/10 text-indigo-300 ring-1 ring-indigo-500/30'
+                      ? 'border-indigo-400/50 bg-indigo-500/15 text-indigo-200 ring-1 ring-indigo-400/40 shadow-sm'
                       : isPast
-                      ? 'border-emerald-500/30 bg-emerald-950/20 text-emerald-400 hover:border-slate-700'
-                      : 'border-slate-800/80 bg-slate-900/40 text-slate-500 hover:text-slate-400'
+                      ? 'border-emerald-500/30 bg-emerald-950/30 text-emerald-300 hover:border-emerald-500/50'
+                      : 'border-white/[0.06] bg-[#0c1224]/50 text-slate-500 hover:text-slate-400'
                   }`}
                 >
                   <StepIcon className="h-3.5 w-3.5 shrink-0" />
@@ -607,7 +733,7 @@ function OnboardingWizard() {
 
         {/* Global Alert Notification */}
         {error && (
-          <div className="mb-6 p-4 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-center justify-between gap-3">
+          <div className="mb-6 p-4 rounded-2xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-center justify-between gap-3 backdrop-blur-md">
             <div className="flex items-center gap-2">
               <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />
               <span>{error}</span>
@@ -622,7 +748,7 @@ function OnboardingWizard() {
         )}
 
         {successNotice && (
-          <div className="mb-6 p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs flex items-center justify-between gap-3">
+          <div className="mb-6 p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs flex items-center justify-between gap-3 backdrop-blur-md">
             <div className="flex items-center gap-2">
               <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
               <span>{successNotice}</span>
@@ -637,7 +763,8 @@ function OnboardingWizard() {
         )}
 
         {/* Wizard Card Body */}
-        <Card className="border border-slate-800 bg-slate-900/80 backdrop-blur-xl shadow-2xl p-6 sm:p-8 rounded-2xl">
+        <Card className="border border-white/10 bg-[#0c1224]/90 backdrop-blur-2xl shadow-2xl p-6 sm:p-8 rounded-2xl relative overflow-hidden">
+          <div className="absolute top-0 inset-x-0 h-[1px] bg-gradient-to-r from-transparent via-purple-500/40 to-transparent pointer-events-none" />
           {/* ================= STEP 1: WELCOME ================= */}
           {currentStep === 1 && (
             <div className="space-y-6">
@@ -745,6 +872,20 @@ function OnboardingWizard() {
                     onChange={(e) => setProfileIndustry(e.target.value)}
                     placeholder="e.g. Software Consulting, Marketing Agency"
                     className="bg-slate-950 border-slate-800 text-sm"
+                    required
+                  />
+                </div>
+
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-medium text-slate-300 mb-1">
+                    Company Description <span className="text-rose-400">*</span>
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={profileDescription}
+                    onChange={(e) => setProfileDescription(e.target.value)}
+                    placeholder="Describe what your company does, who you serve, core offerings, and any important support guidance..."
+                    className="w-full rounded-md bg-slate-950 border border-slate-800 p-2.5 text-sm text-slate-200 focus:outline-none focus:border-indigo-500"
                     required
                   />
                 </div>
@@ -1058,7 +1199,7 @@ function OnboardingWizard() {
                   Teach FillFlow
                 </h2>
                 <p className="text-xs text-slate-400 mt-1">
-                  What should FillFlow know about your company? Add knowledge items below so the AI understands your services, pricing guidelines, and workflows.
+                  FillFlow uses your saved Company Dataset as the single source of truth for automated email replies. Add at least your Products &amp; Services plus Pricing, Policies, or Customer FAQs before finishing setup.
                 </p>
               </div>
 
@@ -1095,11 +1236,12 @@ function OnboardingWizard() {
                       onChange={(e) => setNewKnowledgeCategory(e.target.value)}
                       className="w-full bg-slate-900 border border-slate-800 rounded-md px-2.5 h-9 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
                     >
-                      <option value="company">About Company</option>
-                      <option value="services">Services & Products</option>
-                      <option value="commercial">Pricing & Policies</option>
+                      <option value="company">Company Details</option>
+                      <option value="services">Products &amp; Services</option>
+                      <option value="pricing">Pricing</option>
+                      <option value="policies">Policies (Refunds, Returns, Terms)</option>
+                      <option value="communication">Customer Communication &amp; FAQs</option>
                       <option value="partnerships">Partnerships</option>
-                      <option value="communication">Communication</option>
                     </select>
                   </div>
                 </div>
@@ -1215,12 +1357,17 @@ function OnboardingWizard() {
           {currentStep === 5 && (
             <div className="space-y-6">
               <div>
-                <h2 className="text-xl font-bold text-white flex items-center gap-2">
-                  <ShieldCheck className="h-5 w-5 text-indigo-400" />
-                  AI Safety & Permissions
-                </h2>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-xl font-bold text-white flex items-center gap-2">
+                    <ShieldCheck className="h-5 w-5 text-indigo-400" />
+                    AI Safety &amp; Permissions
+                  </h2>
+                  <Badge variant="outline" className="text-[11px] bg-amber-500/10 text-amber-300 border-amber-500/30">
+                    AI Approval — Coming Soon
+                  </Badge>
+                </div>
                 <p className="text-xs text-slate-400 mt-1">
-                  FillFlow automatically handles low-risk conversations while sensitive commercial and legal actions require your approval.
+                  Automated replies currently use your verified Company Dataset and deterministic templates directly. Draft-based AI Approval review is temporarily disabled (Coming Soon).
                 </p>
               </div>
 
@@ -1369,78 +1516,351 @@ function OnboardingWizard() {
             </div>
           )}
 
-          {/* ================= STEP 6: CONNECT GMAIL ================= */}
+          {/* ================= STEP 6: INTEGRATIONS SETUP & AUTHORIZATION ================= */}
           {currentStep === 6 && (
             <div className="space-y-6">
-              <div>
-                <h2 className="text-xl font-bold text-white flex items-center gap-2">
-                  <Mail className="h-5 w-5 text-indigo-400" />
-                  Connect Gmail
-                </h2>
-                <p className="text-xs text-slate-400 mt-1">
-                  FillFlow can use your business Gmail to understand customer emails and respond according to your AI permissions.
-                </p>
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-white/[0.08] pb-4">
+                <div>
+                  <h2 className="text-xl font-bold text-white flex items-center gap-2">
+                    <ShieldCheck className="h-5 w-5 text-indigo-400" />
+                    Channel Integrations & Authorization
+                  </h2>
+                  <p className="text-xs text-slate-400 mt-1">
+                    Live communication channels require platform administrator approval before they can be connected or activated.
+                  </p>
+                </div>
+
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    refreshIntegrations();
+                    refreshGmailStatus();
+                  }}
+                  disabled={checkingIntegrations || checkingGmail}
+                  className="self-start sm:self-auto text-xs border-white/10 text-slate-300 hover:text-white rounded-xl"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 mr-1.5 ${
+                      checkingIntegrations || checkingGmail ? 'animate-spin' : ''
+                    }`}
+                  />
+                  Refresh Permissions
+                </Button>
               </div>
 
-              {gmailStatus === 'connected' ? (
-                <div className="p-6 rounded-xl border border-emerald-500/30 bg-emerald-950/20 text-center space-y-3">
-                  <div className="inline-flex h-12 w-12 items-center justify-center rounded-full bg-emerald-500/20 text-emerald-400">
-                    <CheckCircle2 className="h-6 w-6" />
-                  </div>
-                  <h3 className="text-base font-bold text-white">
-                    Gmail Connected Successfully
-                  </h3>
-                  <p className="text-xs text-slate-300">
-                    Your mailbox <span className="font-semibold text-white">{gmailEmail || 'Business Gmail'}</span> is connected and synchronized with FillFlow AI automation.
-                  </p>
-                  <div className="pt-2">
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => refreshGmailStatus()}
-                      disabled={checkingGmail}
-                      className="text-xs border-slate-700 text-slate-300"
-                    >
-                      <RefreshCw className={`h-3.5 w-3.5 mr-1.5 ${checkingGmail ? 'animate-spin' : ''}`} />
-                      Refresh Connection Status
-                    </Button>
-                  </div>
-                </div>
-              ) : (
-                <div className="p-6 rounded-xl border border-slate-800 bg-slate-950/60 text-center space-y-4">
-                  <div className="inline-flex h-12 w-12 items-center justify-center rounded-full bg-indigo-500/10 text-indigo-400">
-                    <Mail className="h-6 w-6" />
-                  </div>
-                  <div className="space-y-1">
-                    <h3 className="text-base font-bold text-white">
-                      Connect your business Gmail
-                    </h3>
-                    <p className="text-xs text-slate-400 max-w-md mx-auto leading-relaxed">
-                      Authorize FillFlow securely via Google OAuth 2.0. No passwords or tokens are stored in the browser, and you can disconnect anytime.
-                    </p>
-                  </div>
+              {/* 1. GMAIL INTEGRATION CARD */}
+              {(() => {
+                const emailAuth = automations['email'];
+                const status = emailAuth?.permissionStatus || 'NOT_AUTHORIZED';
+                const isApproved = status === 'APPROVED';
+                const isPending = status === 'PENDING_APPROVAL';
+                const isDisabled = status === 'DISABLED';
+                const isBusy = requestingType === 'email';
 
-                  <div className="flex flex-col sm:flex-row items-center justify-center gap-3 pt-2">
-                    <Button
-                      onClick={handleConnectGmail}
-                      className="w-full sm:w-auto bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-500 hover:to-purple-500 text-white font-medium px-6 shadow-lg shadow-indigo-600/20"
-                    >
-                      <ExternalLink className="h-4 w-4 mr-2" />
-                      Connect Gmail via Google
-                    </Button>
+                return (
+                  <div className="p-5 rounded-2xl border border-white/[0.08] bg-[#0c1224]/80 backdrop-blur-xl space-y-4">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-center gap-3">
+                        <div className="p-2.5 rounded-xl border border-purple-500/20 bg-purple-500/10 text-purple-400">
+                          <Mail className="h-5 w-5" />
+                        </div>
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <h3 className="text-sm font-bold text-white">
+                              Gmail Integration (Google OAuth 2.0)
+                            </h3>
+                          </div>
+                          <p className="text-xs text-slate-400 mt-0.5">
+                            Connect your Google Workspace / Gmail business inbox for automated lead scoping.
+                          </p>
+                        </div>
+                      </div>
 
-                    <Button
-                      variant="outline"
-                      onClick={() => refreshGmailStatus()}
-                      disabled={checkingGmail}
-                      className="w-full sm:w-auto text-xs border-slate-800 text-slate-400 hover:text-white"
-                    >
-                      <RefreshCw className={`h-3.5 w-3.5 mr-1.5 ${checkingGmail ? 'animate-spin' : ''}`} />
-                      Check Status
-                    </Button>
+                      {/* Status Badge */}
+                      {isApproved && (
+                        <Badge
+                          variant="outline"
+                          className="border-emerald-500/40 bg-emerald-950/60 text-emerald-400 text-xs px-2.5 py-0.5 flex items-center gap-1 font-semibold"
+                        >
+                          <CheckCircle2 className="h-3 w-3" /> Approved
+                        </Badge>
+                      )}
+                      {isPending && (
+                        <Badge
+                          variant="outline"
+                          className="border-amber-500/40 bg-amber-950/60 text-amber-300 text-xs px-2.5 py-0.5 flex items-center gap-1 font-semibold animate-pulse"
+                        >
+                          <Clock className="h-3 w-3" /> Pending Approval
+                        </Badge>
+                      )}
+                      {isDisabled && (
+                        <Badge
+                          variant="outline"
+                          className="border-rose-500/40 bg-rose-950/60 text-rose-400 text-xs px-2.5 py-0.5 flex items-center gap-1 font-semibold"
+                        >
+                          <Lock className="h-3 w-3" /> Disabled
+                        </Badge>
+                      )}
+                      {!isApproved && !isPending && !isDisabled && (
+                        <Badge
+                          variant="outline"
+                          className="border-slate-700 bg-slate-900 text-slate-400 text-xs px-2.5 py-0.5 flex items-center gap-1 font-semibold"
+                        >
+                          <Lock className="h-3 w-3 text-amber-400" /> Not Authorized
+                        </Badge>
+                      )}
+                    </div>
+
+                    {/* Card Body based on authorization status */}
+                    {isApproved ? (
+                      <div className="pt-2 border-t border-white/[0.06]">
+                        {gmailStatus === 'connected' ? (
+                          <div className="p-3.5 rounded-xl border border-emerald-500/30 bg-emerald-950/20 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                            <div className="flex items-center gap-2.5 text-xs text-emerald-300">
+                              <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
+                              <span>
+                                Connected: <strong className="text-white">{gmailEmail || 'Business Gmail'}</strong>
+                              </span>
+                            </div>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => refreshGmailStatus()}
+                              disabled={checkingGmail}
+                              className="text-xs border-emerald-500/30 text-emerald-300 rounded-lg"
+                            >
+                              <RefreshCw className={`h-3 w-3 mr-1.5 ${checkingGmail ? 'animate-spin' : ''}`} />
+                              Refresh Status
+                            </Button>
+                          </div>
+                        ) : (
+                          <div className="flex flex-col sm:flex-row items-center gap-3">
+                            <Button
+                              onClick={handleConnectGmail}
+                              className="w-full sm:w-auto bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-500 hover:to-purple-500 text-white font-medium text-xs px-5 shadow-lg shadow-indigo-600/20"
+                            >
+                              <ExternalLink className="h-3.5 w-3.5 mr-2" />
+                              Connect Gmail via Google
+                            </Button>
+                            <Button
+                              variant="outline"
+                              onClick={() => refreshGmailStatus()}
+                              disabled={checkingGmail}
+                              className="w-full sm:w-auto text-xs border-white/10 text-slate-400 hover:text-white"
+                            >
+                              <RefreshCw className={`h-3 w-3 mr-1.5 ${checkingGmail ? 'animate-spin' : ''}`} />
+                              Check Status
+                            </Button>
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="pt-2 border-t border-white/[0.06] flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                        <p className="text-slate-400 leading-relaxed">
+                          {isPending
+                            ? 'Authorization request has been submitted to the platform administrator. Once approved, the Google OAuth button will unlock.'
+                            : isDisabled
+                            ? 'Gmail integration has been deactivated for this company workspace by an administrator.'
+                            : 'Administrator authorization is required before connecting Google OAuth or syncing mailbox data.'}
+                        </p>
+                        {!isApproved && !isPending && !isDisabled && (
+                          <Button
+                            size="sm"
+                            variant="glow"
+                            onClick={() => handleRequestApproval('email')}
+                            disabled={isBusy}
+                            className="text-xs shrink-0 rounded-xl"
+                          >
+                            <Key className="h-3.5 w-3.5 mr-1.5" />
+                            {isBusy ? 'Submitting...' : 'Request Authorization'}
+                          </Button>
+                        )}
+                      </div>
+                    )}
                   </div>
-                </div>
-              )}
+                );
+              })()}
+
+              {/* 2. WEB CHAT INTEGRATION CARD */}
+              {(() => {
+                const webAuth = automations['web'];
+                const status = webAuth?.permissionStatus || 'NOT_AUTHORIZED';
+                const isApproved = status === 'APPROVED';
+                const isPending = status === 'PENDING_APPROVAL';
+                const isDisabled = status === 'DISABLED';
+                const isBusy = requestingType === 'web';
+
+                return (
+                  <div className="p-5 rounded-2xl border border-white/[0.08] bg-[#0c1224]/80 backdrop-blur-xl space-y-4">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-center gap-3">
+                        <div className="p-2.5 rounded-xl border border-cyan-500/20 bg-cyan-500/10 text-cyan-400">
+                          <Globe className="h-5 w-5" />
+                        </div>
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <h3 className="text-sm font-bold text-white">
+                              Web Chat Widget
+                            </h3>
+                          </div>
+                          <p className="text-xs text-slate-400 mt-0.5">
+                            Embeddable website discovery assistant to qualify prospect inquiries in real time.
+                          </p>
+                        </div>
+                      </div>
+
+                      {/* Status Badge */}
+                      {isApproved && (
+                        <Badge
+                          variant="outline"
+                          className="border-emerald-500/40 bg-emerald-950/60 text-emerald-400 text-xs px-2.5 py-0.5 flex items-center gap-1 font-semibold"
+                        >
+                          <CheckCircle2 className="h-3 w-3" /> Approved
+                        </Badge>
+                      )}
+                      {isPending && (
+                        <Badge
+                          variant="outline"
+                          className="border-amber-500/40 bg-amber-950/60 text-amber-300 text-xs px-2.5 py-0.5 flex items-center gap-1 font-semibold animate-pulse"
+                        >
+                          <Clock className="h-3 w-3" /> Pending Approval
+                        </Badge>
+                      )}
+                      {isDisabled && (
+                        <Badge
+                          variant="outline"
+                          className="border-rose-500/40 bg-rose-950/60 text-rose-400 text-xs px-2.5 py-0.5 flex items-center gap-1 font-semibold"
+                        >
+                          <Lock className="h-3 w-3" /> Disabled
+                        </Badge>
+                      )}
+                      {!isApproved && !isPending && !isDisabled && (
+                        <Badge
+                          variant="outline"
+                          className="border-slate-700 bg-slate-900 text-slate-400 text-xs px-2.5 py-0.5 flex items-center gap-1 font-semibold"
+                        >
+                          <Lock className="h-3 w-3 text-amber-400" /> Not Authorized
+                        </Badge>
+                      )}
+                    </div>
+
+                    <div className="pt-2 border-t border-white/[0.06] flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                      <p className="text-slate-400 leading-relaxed">
+                        {isApproved
+                          ? 'Web Chat automation is authorized. You can configure your website domain and customize appearance in the dashboard after onboarding.'
+                          : isPending
+                          ? 'Web Chat authorization request submitted to administrator.'
+                          : isDisabled
+                          ? 'Web Chat automation is currently disabled for this workspace by administrator.'
+                          : 'Administrator authorization is required before enabling the public Web Chat widget.'}
+                      </p>
+                      {!isApproved && !isPending && !isDisabled && (
+                        <Button
+                          size="sm"
+                          variant="glow"
+                          onClick={() => handleRequestApproval('web')}
+                          disabled={isBusy}
+                          className="text-xs shrink-0 rounded-xl"
+                        >
+                          <Key className="h-3.5 w-3.5 mr-1.5" />
+                          {isBusy ? 'Submitting...' : 'Request Authorization'}
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {/* 3. WHATSAPP INTEGRATION CARD */}
+              {(() => {
+                const waAuth = automations['whatsapp'];
+                const status = waAuth?.permissionStatus || 'NOT_AUTHORIZED';
+                const isApproved = status === 'APPROVED';
+                const isPending = status === 'PENDING_APPROVAL';
+                const isDisabled = status === 'DISABLED';
+                const isBusy = requestingType === 'whatsapp';
+
+                return (
+                  <div className="p-5 rounded-2xl border border-white/[0.08] bg-[#0c1224]/80 backdrop-blur-xl space-y-4">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-center gap-3">
+                        <div className="p-2.5 rounded-xl border border-emerald-500/20 bg-emerald-500/10 text-emerald-400">
+                          <MessageSquare className="h-5 w-5" />
+                        </div>
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <h3 className="text-sm font-bold text-white">
+                              WhatsApp Cloud API
+                            </h3>
+                          </div>
+                          <p className="text-xs text-slate-400 mt-0.5">
+                            Automate incoming client WhatsApp messages via Meta Cloud API.
+                          </p>
+                        </div>
+                      </div>
+
+                      {/* Status Badge */}
+                      {isApproved && (
+                        <Badge
+                          variant="outline"
+                          className="border-emerald-500/40 bg-emerald-950/60 text-emerald-400 text-xs px-2.5 py-0.5 flex items-center gap-1 font-semibold"
+                        >
+                          <CheckCircle2 className="h-3 w-3" /> Approved
+                        </Badge>
+                      )}
+                      {isPending && (
+                        <Badge
+                          variant="outline"
+                          className="border-amber-500/40 bg-amber-950/60 text-amber-300 text-xs px-2.5 py-0.5 flex items-center gap-1 font-semibold animate-pulse"
+                        >
+                          <Clock className="h-3 w-3" /> Pending Approval
+                        </Badge>
+                      )}
+                      {isDisabled && (
+                        <Badge
+                          variant="outline"
+                          className="border-rose-500/40 bg-rose-950/60 text-rose-400 text-xs px-2.5 py-0.5 flex items-center gap-1 font-semibold"
+                        >
+                          <Lock className="h-3 w-3" /> Disabled
+                        </Badge>
+                      )}
+                      {!isApproved && !isPending && !isDisabled && (
+                        <Badge
+                          variant="outline"
+                          className="border-slate-700 bg-slate-900 text-slate-400 text-xs px-2.5 py-0.5 flex items-center gap-1 font-semibold"
+                        >
+                          <Lock className="h-3 w-3 text-amber-400" /> Not Authorized
+                        </Badge>
+                      )}
+                    </div>
+
+                    <div className="pt-2 border-t border-white/[0.06] flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                      <p className="text-slate-400 leading-relaxed">
+                        {isApproved
+                          ? 'WhatsApp automation is approved. You can register your Meta Cloud API phone number in the dashboard after onboarding.'
+                          : isPending
+                          ? 'WhatsApp authorization request submitted to administrator.'
+                          : isDisabled
+                          ? 'WhatsApp automation is currently disabled for this workspace by administrator.'
+                          : 'Administrator authorization is required before connecting Meta WhatsApp Cloud API.'}
+                      </p>
+                      {!isApproved && !isPending && !isDisabled && (
+                        <Button
+                          size="sm"
+                          variant="glow"
+                          onClick={() => handleRequestApproval('whatsapp')}
+                          disabled={isBusy}
+                          className="text-xs shrink-0 rounded-xl"
+                        >
+                          <Key className="h-3.5 w-3.5 mr-1.5" />
+                          {isBusy ? 'Submitting...' : 'Request Authorization'}
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
 
               <div className="pt-6 border-t border-slate-800 flex items-center justify-between">
                 <Button
@@ -1454,16 +1874,15 @@ function OnboardingWizard() {
                 </Button>
 
                 <div className="flex items-center gap-3">
-                  {gmailStatus !== 'connected' && (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      onClick={() => navigateToStep(7)}
-                      className="text-xs text-slate-400 hover:text-white"
-                    >
-                      Skip for now
-                    </Button>
-                  )}
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    onClick={() => navigateToStep(7)}
+                    className="text-xs text-slate-400 hover:text-white"
+                  >
+                    Skip for now
+                  </Button>
+
                   <Button
                     type="button"
                     onClick={() => navigateToStep(7)}
@@ -1540,25 +1959,31 @@ function OnboardingWizard() {
                           : 'bg-amber-500/20 text-amber-400'
                       }`}
                     >
-                      {knowledgeList.length > 0 ? '✓' : '!'}
+                      {knowledgeList.length > 0 && datasetReadiness.isComplete ? '✓' : '!'}
                     </div>
                     <div>
-                      <p className="font-semibold text-slate-200">Company Knowledge</p>
+                      <p className="font-semibold text-slate-200">Mandatory Company Dataset</p>
                       <p className="text-slate-400">
-                        {knowledgeList.length > 0
+                        {datasetReadiness.isComplete
                           ? `${knowledgeList.length} verified item(s) saved in PostgreSQL`
-                          : 'No knowledge items added yet'}
+                          : `Missing: ${datasetReadiness.missing.join(' • ')}`}
                       </p>
                     </div>
                   </div>
-                  {knowledgeList.length > 0 ? (
+                  {datasetReadiness.isComplete ? (
                     <Badge className="bg-emerald-500/20 text-emerald-300 border-emerald-500/30 text-[10px]">
                       Complete
                     </Badge>
                   ) : (
-                    <Badge variant="outline" className="border-amber-500/30 text-amber-400 text-[10px]">
-                      Recommended
-                    </Badge>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => navigateToStep(4)}
+                      className="text-[10px] h-7 border-amber-500/30 text-amber-300 hover:bg-amber-500/10"
+                    >
+                      Complete in Step 4
+                    </Button>
                   )}
                 </div>
 
@@ -1616,7 +2041,7 @@ function OnboardingWizard() {
               <div className="p-4 rounded-xl border border-indigo-500/20 bg-indigo-500/5 text-xs text-slate-300 space-y-1">
                 <p className="font-semibold text-indigo-300">Ready to Launch Workspace</p>
                 <p className="text-slate-400 leading-relaxed">
-                  Your workspace is ready. Clicking &quot;Finish Setup&quot; will mark onboarding as complete and take you directly to your company dashboard.
+                  Email automation stays <strong className="text-slate-200">OFF by default</strong> after onboarding until your Gmail mailbox is connected and you explicitly enable it in <strong className="text-slate-200">Email Automation</strong>. Clicking &quot;Finish Setup&quot; marks onboarding complete and opens your dashboard.
                 </p>
               </div>
 

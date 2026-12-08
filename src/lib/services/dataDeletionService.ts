@@ -79,6 +79,17 @@ export async function purgeCompanyGmailData(
     },
   });
 
+  // 3b. Delete relational approval items, attempts, and skipped email messages
+  await prisma.aiApprovalSendAttempt.deleteMany({
+    where: { companyIdSnapshot: companyId },
+  });
+  await prisma.aiApprovalItem.deleteMany({
+    where: { companyId },
+  });
+  await prisma.skippedEmailMessage.deleteMany({
+    where: { companyId },
+  });
+
   // 4. Record audit log entry
   try {
     await prisma.automationQuotaAuditLog.create({

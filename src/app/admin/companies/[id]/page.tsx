@@ -14,6 +14,7 @@ import {
   Users,
   CheckCircle2,
   Lock,
+  Clock,
   ArrowLeft,
   RefreshCw,
   AlertCircle,
@@ -38,6 +39,7 @@ interface CompanyDetail {
   automations: Array<{
     automationType: 'web' | 'whatsapp' | 'email';
     enabled: boolean;
+    permissionStatus?: 'NOT_AUTHORIZED' | 'PENDING_APPROVAL' | 'APPROVED' | 'DISABLED';
     activatedAt: string | null;
     expiresAt: string | null;
   }>;
@@ -223,22 +225,22 @@ export default function AdminCompanyDetailPage() {
   ];
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
+    <div className="min-h-screen bg-[#060913] text-slate-100 flex flex-col ambient-bg relative overflow-x-clip">
       <Navbar />
 
-      <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6">
+      <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6 relative z-10">
         <div className="flex items-center gap-2 text-xs text-slate-400">
-          <Link href="/admin/companies" className="hover:text-white flex items-center gap-1">
+          <Link href="/admin/companies" className="hover:text-purple-400 flex items-center gap-1.5 transition-colors">
             <ArrowLeft className="h-3.5 w-3.5" /> Back to Workspaces
           </Link>
-          <span>/</span>
-          <span className="text-slate-200">{company?.name || 'Workspace Details'}</span>
+          <span className="text-slate-600">/</span>
+          <span className="text-slate-200 font-medium">{company?.name || 'Workspace Details'}</span>
         </div>
 
         {/* Company Header */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-800 pb-5">
-          <div className="flex items-center gap-3">
-            <div className="p-2.5 rounded-xl border border-purple-500/30 bg-purple-500/10 text-purple-400">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-white/[0.08] pb-5">
+          <div className="flex items-center gap-3.5">
+            <div className="p-3 rounded-2xl border border-purple-500/30 bg-purple-500/10 text-purple-400 shadow-lg shadow-purple-500/10">
               <Building2 className="h-6 w-6" />
             </div>
             <div>
@@ -246,7 +248,7 @@ export default function AdminCompanyDetailPage() {
                 <h1 className="text-xl sm:text-2xl font-bold text-white tracking-tight">
                   {company?.name || 'Loading Workspace...'}
                 </h1>
-                <Badge variant="purple" className="text-[10px]">
+                <Badge variant="purple" className="text-[10px] rounded-full px-2.5 py-0.5 font-mono">
                   ID: {companyId?.slice(0, 10)}...
                 </Badge>
               </div>
@@ -261,7 +263,7 @@ export default function AdminCompanyDetailPage() {
             size="sm"
             onClick={fetchDetail}
             disabled={loading}
-            className="text-xs border-slate-700 bg-slate-900/60"
+            className="text-xs border-white/[0.1] bg-white/[0.03] hover:bg-white/[0.08] rounded-full px-4"
           >
             <RefreshCw className={`h-3.5 w-3.5 mr-1.5 ${loading ? 'animate-spin' : ''}`} />
             Refresh
@@ -308,11 +310,19 @@ export default function AdminCompanyDetailPage() {
                     </div>
                     {isEnabled ? (
                       <Badge variant="success" className="text-[10px] flex items-center gap-1 font-semibold">
-                        <CheckCircle2 className="h-3 w-3" /> ACTIVE
+                        <CheckCircle2 className="h-3 w-3" /> APPROVED
+                      </Badge>
+                    ) : status?.permissionStatus === 'PENDING_APPROVAL' ? (
+                      <Badge variant="outline" className="text-[10px] flex items-center gap-1 font-semibold text-amber-300 border-amber-500/40 bg-amber-950/60 animate-pulse">
+                        <Clock className="h-3 w-3" /> PENDING APPROVAL
+                      </Badge>
+                    ) : status?.permissionStatus === 'DISABLED' ? (
+                      <Badge variant="outline" className="text-[10px] flex items-center gap-1 font-semibold text-rose-400 border-rose-500/40 bg-rose-950/60">
+                        <Lock className="h-3 w-3" /> DISABLED
                       </Badge>
                     ) : (
                       <Badge variant="outline" className="text-[10px] flex items-center gap-1 text-slate-400 border-slate-700 bg-slate-950">
-                        <Lock className="h-3 w-3 text-amber-400" /> LOCKED
+                        <Lock className="h-3 w-3 text-amber-400" /> NOT AUTHORIZED
                       </Badge>
                     )}
                   </div>
@@ -338,7 +348,13 @@ export default function AdminCompanyDetailPage() {
                       className="w-full text-xs flex items-center justify-center gap-1.5"
                     >
                       <Key className="h-3 w-3" />
-                      {isBusy ? 'Updating...' : isEnabled ? 'Deactivate Access' : 'Activate Access'}
+                      {isBusy
+                        ? 'Updating...'
+                        : isEnabled
+                        ? 'Revoke Access'
+                        : status?.permissionStatus === 'PENDING_APPROVAL'
+                        ? 'Approve & Activate'
+                        : 'Activate Access'}
                     </Button>
                   </div>
                 </Card>

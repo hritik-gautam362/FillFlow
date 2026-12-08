@@ -20,16 +20,34 @@ function buildConnectionString(): string {
       url.searchParams.set('pool_timeout', '30');
     }
     if (!url.searchParams.has('connect_timeout')) {
-      url.searchParams.set('connect_timeout', '15');
+      url.searchParams.set('connect_timeout', '30');
     }
     if (!url.searchParams.has('max_idle_connection_lifetime')) {
-      url.searchParams.set('max_idle_connection_lifetime', '15');
+      url.searchParams.set('max_idle_connection_lifetime', '60');
     }
     return url.toString();
   } catch {
     const separator = connectionString.includes('?') ? '&' : '?';
-    return `${connectionString}${separator}connection_limit=5&pool_timeout=30&connect_timeout=15&max_idle_connection_lifetime=15`;
+    return `${connectionString}${separator}connection_limit=5&pool_timeout=30&connect_timeout=30&max_idle_connection_lifetime=60`;
   }
+}
+
+let sharedPool: Pool | null = null;
+
+export function getDbPool(): Pool {
+  if (!sharedPool) {
+    const connectionString = buildConnectionString();
+    sharedPool = new Pool({
+      connectionString,
+      max: 10,
+      idleTimeoutMillis: 60000,
+      connectionTimeoutMillis: 30000,
+    });
+    sharedPool.on('error', (err: Error) => {
+      console.warn('Neon connection pool warning:', err.message);
+    });
+  }
+  return sharedPool;
 }
 
 function createPrismaClient(): PrismaClient {
@@ -40,15 +58,7 @@ function createPrismaClient(): PrismaClient {
     });
   }
 
-  const pool = new Pool({
-    connectionString,
-    max: 5,
-    idleTimeoutMillis: 15000,
-    connectionTimeoutMillis: 15000,
-  });
-  pool.on('error', (err: Error) => {
-    console.warn('Neon connection pool warning:', err.message);
-  });
+  const pool = getDbPool();
   const adapter = new PrismaNeon(pool);
 
   return new PrismaClient({
@@ -63,9 +73,7 @@ const globalForPrisma = globalThis as unknown as {
 
 export const prisma: PrismaClient = globalForPrisma.prisma ?? createPrismaClient();
 
-if (process.env.NODE_ENV !== 'production') {
-  globalForPrisma.prisma = prisma;
-}
+globalForPrisma.prisma = prisma;
 
 export function getPrismaClient(): PrismaClient {
   return prisma;

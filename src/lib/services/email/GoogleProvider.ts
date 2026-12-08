@@ -50,6 +50,13 @@ export class GoogleProvider implements EmailProvider {
   private config: GoogleProviderConfig;
   private simulatedRepliedThreads = new Set<string>();
   private simulatedReadMessages = new Set<string>();
+  private fetchedMessageBodyIds = new Set<string>();
+  private simulatedMessages = new Map<
+    string,
+    Partial<ParsedInboundEmail> & { internalDate?: number; labelIds?: string[]; snippet?: string }
+  >();
+  private simulatedHistoryExpired = false;
+  private simulatedHistoryResponse: { messageIds: string[]; latestHistoryId: string } | null = null;
 
   constructor(config?: GoogleProviderConfig) {
     const isSimulated =
@@ -357,10 +364,206 @@ export class GoogleProvider implements EmailProvider {
   }
 
   /**
+   * Diagnostic test helpers for verifying that message bodies are NOT fetched for historical emails.
+   */
+  wasMessageBodyFetched(messageId: string): boolean {
+    return this.fetchedMessageBodyIds.has(messageId);
+  }
+
+  getFetchedMessageBodyIds(): string[] {
+    return Array.from(this.fetchedMessageBodyIds);
+  }
+
+  clearFetchedMessageBodyIds(): void {
+    this.fetchedMessageBodyIds.clear();
+  }
+
+  setSimulatedMessage(
+    id: string,
+    msg: Partial<ParsedInboundEmail> & { internalDate?: number; labelIds?: string[]; snippet?: string }
+  ): void {
+    this.simulatedMessages.set(id, msg);
+  }
+
+  clearSimulatedMessages(): void {
+    this.simulatedMessages.clear();
+  }
+
+  setSimulatedHistory(history: { messageIds: string[]; latestHistoryId: string } | null): void {
+    this.simulatedHistoryResponse = history;
+  }
+
+  setSimulatedHistoryExpired(expired: boolean): void {
+    this.simulatedHistoryExpired = expired;
+  }
+
+  /**
+   * Fetches lightweight Gmail message metadata (format=minimal) to inspect internalDate and labels
+   * WITHOUT fetching or downloading full message bodies, HTML, or attachments.
+   */
+  async getMessageMetadata(messageId: string): Promise<{
+    id: string;
+    threadId: string;
+    internalDate?: number;
+    labelIds?: string[];
+    snippet?: string;
+  }> {
+    if (this.config.simulated) {
+      const mock = this.simulatedMessages.get(messageId);
+      if (mock) {
+        const iDate =
+          mock.internalDate ??
+          (typeof mock.timestamp === 'number' ? mock.timestamp : undefined);
+        return {
+          id: messageId,
+          threadId: (mock.metadata?.gmailThreadId as string) || `thread-${messageId}`,
+          internalDate: iDate,
+          labelIds: mock.labelIds || ['INBOX'],
+          snippet: mock.snippet || (mock.text ? mock.text.slice(0, 100) : ''),
+        };
+      }
+      return {
+        id: messageId,
+        threadId: `thread-${messageId}`,
+        internalDate: Date.now(),
+        labelIds: ['INBOX'],
+      };
+    }
+
+    let accessToken = await this.getValidAccessToken();
+    let res = await fetch(
+      `https://gmail.googleapis.com/gmail/v1/users/me/messages/${messageId}?format=minimal`,
+      {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      }
+    );
+
+    if (res.status === 401 && this.config.refreshToken && !this.config.simulated) {
+      const refreshed = await this.refreshAccessToken();
+      accessToken = refreshed.accessToken;
+      res = await fetch(
+        `https://gmail.googleapis.com/gmail/v1/users/me/messages/${messageId}?format=minimal`,
+        {
+          headers: { Authorization: `Bearer ${accessToken}` },
+        }
+      );
+    }
+
+    if (!res.ok) {
+      const err = await res.text();
+      console.error(`[GoogleProvider] Failed to fetch message metadata for ${messageId} (${res.status}): ${err}`);
+      throw new Error(`Failed to fetch message metadata for ${messageId} (${res.status})`);
+    }
+
+    const data = await res.json();
+    const internalDate =
+      data.internalDate && !isNaN(Number(data.internalDate)) && Number(data.internalDate) > 0
+        ? Number(data.internalDate)
+        : undefined;
+
+    return {
+      id: data.id,
+      threadId: data.threadId,
+      internalDate,
+      labelIds: data.labelIds,
+      snippet: data.snippet,
+    };
+  }
+
+  /**
+   * Queries messages using Gmail search query syntax (e.g. `after:<unix_seconds>`).
+   * Returns message IDs and thread IDs matching the query.
+   */
+  async listMessages(options: {
+    query: string;
+    maxResults?: number;
+    pageToken?: string;
+  }): Promise<{ messages: Array<{ id: string; threadId: string }>; nextPageToken?: string }> {
+    const { query, maxResults = 20, pageToken } = options;
+
+    if (this.config.simulated) {
+      let matchedMessages = Array.from(this.simulatedMessages.entries()).map(([id, m]) => ({
+        id,
+        threadId: (m.metadata?.gmailThreadId as string) || `thread-${id}`,
+        internalDate: m.internalDate ?? (typeof m.timestamp === 'number' ? m.timestamp : Date.now()),
+      }));
+
+      const afterMatch = query.match(/after:(\d+)/);
+      if (afterMatch) {
+        const afterMs = parseInt(afterMatch[1], 10) * 1000;
+        matchedMessages = matchedMessages.filter((m) => m.internalDate >= afterMs);
+      }
+
+      return {
+        messages: matchedMessages.map((m) => ({ id: m.id, threadId: m.threadId })),
+      };
+    }
+
+    let accessToken = await this.getValidAccessToken();
+    const url = new URL('https://gmail.googleapis.com/gmail/v1/users/me/messages');
+    url.searchParams.set('q', query);
+    url.searchParams.set('maxResults', String(maxResults));
+    if (pageToken) {
+      url.searchParams.set('pageToken', pageToken);
+    }
+
+    let res = await fetch(url.toString(), {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+
+    if (res.status === 401 && this.config.refreshToken && !this.config.simulated) {
+      const refreshed = await this.refreshAccessToken();
+      accessToken = refreshed.accessToken;
+      res = await fetch(url.toString(), {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+    }
+
+    if (!res.ok) {
+      const err = await res.text();
+      throw new Error(`Failed to list Gmail messages (${res.status}): ${err}`);
+    }
+
+    const data = await res.json();
+    return {
+      messages: (data.messages as Array<{ id: string; threadId: string }>) || [],
+      nextPageToken: data.nextPageToken,
+    };
+  }
+
+  /**
    * Fetches and parses a single Gmail message by ID.
+   * Records message ID in fetchedMessageBodyIds for observability and testing.
    */
   async fetchMessage(messageId: string): Promise<ParsedInboundEmail> {
+    this.fetchedMessageBodyIds.add(messageId);
+
     if (this.config.simulated) {
+      const mock = this.simulatedMessages.get(messageId);
+      if (mock) {
+        const iDate =
+          mock.internalDate ??
+          (typeof mock.timestamp === 'number' ? mock.timestamp : Date.now());
+        return {
+          messageId,
+          sender: mock.sender || 'client@example.com',
+          senderName: mock.senderName || 'Simulated Client',
+          recipient: mock.recipient || this.config.connectedEmail || 'company@workspace.com',
+          subject: mock.subject || 'Inquiry regarding services',
+          text: mock.text || 'Hi, we are looking for services.',
+          html: mock.html,
+          inReplyTo: mock.inReplyTo,
+          references: mock.references,
+          timestamp: iDate,
+          rawHeaders: mock.rawHeaders || {},
+          metadata: {
+            gmailMessageId: messageId,
+            gmailThreadId: (mock.metadata?.gmailThreadId as string) || `thread-${messageId}`,
+            internalDate: iDate,
+            ...(mock.metadata || {}),
+          },
+        };
+      }
       return {
         messageId,
         sender: 'client@example.com',
@@ -410,7 +613,7 @@ export class GoogleProvider implements EmailProvider {
     if (this.config.simulated) {
       return {
         emailAddress: this.config.connectedEmail || 'connected@gmail.com',
-        historyId: '100001',
+        historyId: this.simulatedHistoryResponse?.latestHistoryId || '100001',
       };
     }
 
@@ -448,6 +651,19 @@ export class GoogleProvider implements EmailProvider {
     initialPageToken?: string
   ): Promise<{ messageIds: string[]; latestHistoryId: string; hasMorePages: boolean; nextPageToken?: string }> {
     if (this.config.simulated) {
+      if (this.simulatedHistoryExpired) {
+        const err = new Error(`Gmail historyId ${startHistoryId} is expired or invalid (404)`);
+        (err as unknown as { isExpiredHistoryId: boolean; statusCode: number }).isExpiredHistoryId = true;
+        (err as unknown as { isExpiredHistoryId: boolean; statusCode: number }).statusCode = 404;
+        throw err;
+      }
+      if (this.simulatedHistoryResponse) {
+        return {
+          messageIds: this.simulatedHistoryResponse.messageIds,
+          latestHistoryId: this.simulatedHistoryResponse.latestHistoryId,
+          hasMorePages: false,
+        };
+      }
       return { messageIds: [], latestHistoryId: startHistoryId, hasMorePages: false };
     }
 
@@ -835,7 +1051,10 @@ export class GoogleProvider implements EmailProvider {
     const messageId = headersMap.get('message-id') || msg.id || `gmail-${Date.now()}`;
     const inReplyTo = headersMap.get('in-reply-to') || undefined;
     const references = headersMap.get('references') || undefined;
-    const internalDate = msg.internalDate ? Number(msg.internalDate) : Date.now();
+    const internalDate =
+      msg.internalDate && !isNaN(Number(msg.internalDate)) && Number(msg.internalDate) > 0
+        ? Number(msg.internalDate)
+        : undefined;
 
     // Extract Plain Text and HTML Body
     const { text, html } = this.extractBodyParts(msg.payload);
@@ -851,13 +1070,14 @@ export class GoogleProvider implements EmailProvider {
       html: html || undefined,
       inReplyTo,
       references,
-      timestamp: internalDate,
+      timestamp: internalDate ?? 0,
       rawHeaders: rawHeadersRecord,
       metadata: {
         gmailMessageId: msg.id,
         gmailThreadId: msg.threadId,
         historyId: msg.historyId,
         labelIds: msg.labelIds,
+        internalDate,
       },
     };
   }

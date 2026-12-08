@@ -4,6 +4,10 @@
     {
       "path": "/api/integrations/google/watch/renew",
       "schedule": "0 2 * * *"
+    },
+    {
+      "path": "/api/cron/gmail-sync",
+      "schedule": "0 3 * * *"
     }
   ]
 }

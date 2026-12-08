@@ -4,6 +4,7 @@ import { GoogleProvider, GoogleProviderConfig } from './GoogleProvider';
 import { prisma } from '@/lib/prisma';
 import { AutomationType, ConnectionStatus } from '@prisma/client';
 import { decryptToken, encryptToken } from '@/lib/security/encryption';
+import { isAutomationEnabled } from '@/lib/services/automationAccessService';
 
 let cachedDefaultProvider: EmailProvider | null = null;
 
@@ -48,6 +49,11 @@ export function getEmailProvider(options?: ProviderFactoryOptions): EmailProvide
  * and automatic token-refresh database persistence.
  */
 export async function getGoogleProviderForCompany(companyId: string): Promise<GoogleProvider> {
+  const hasAccess = await isAutomationEnabled(companyId, AutomationType.email);
+  if (!hasAccess) {
+    throw new Error(`Email automation is not authorized by a platform administrator for company ${companyId}.`);
+  }
+
   const connection = await prisma.automationConnection.findUnique({
     where: {
       companyId_automationType: {
@@ -92,32 +98,27 @@ export async function getGoogleProviderForCompany(companyId: string): Promise<Go
     onTokenRefreshed: async ({ accessToken: newAccessToken, tokenExpiry: newExpiry }) => {
       try {
         const encryptedNewAccess = encryptToken(newAccessToken);
-        const currentMeta = ((await prisma.automationConnection.findUnique({
-          where: {
-            companyId_automationType: {
-              companyId,
-              automationType: AutomationType.email,
-            },
-          },
-          select: { metadata: true },
-        }))?.metadata as Record<string, unknown>) || {};
+        const now = new Date();
 
-        await prisma.automationConnection.update({
-          where: {
-            companyId_automationType: {
-              companyId,
-              automationType: AutomationType.email,
-            },
-          },
-          data: {
-            metadata: {
-              ...currentMeta,
-              encryptedAccessToken: encryptedNewAccess,
-              tokenExpiry: newExpiry,
-              lastRefreshedAt: new Date().toISOString(),
-            },
-          },
-        });
+        // Exact-ciphertext atomic compare-and-swap update directly in JSONB
+        // Uses IS NOT DISTINCT FROM to safely handle matching ciphertext and prevent stale overwrites
+        await prisma.$executeRaw`
+          UPDATE "AutomationConnection"
+          SET "metadata" = (
+            COALESCE("metadata", '{}'::jsonb) || jsonb_build_object(
+              'encryptedAccessToken', ${encryptedNewAccess}::text,
+              'tokenExpiry', ${newExpiry}::bigint,
+              'lastRefreshedAt', ${now.toISOString()}::text
+            )
+          ),
+          "updatedAt" = ${now}
+          WHERE "companyId" = ${companyId}
+            AND "automationType" = 'email'::"AutomationType"
+            AND (
+              ("metadata"->>'encryptedAccessToken') IS NOT DISTINCT FROM ${encryptedAccessToken}
+              OR ("metadata"->>'encryptedAccessToken') IS NULL
+            )
+        `;
       } catch (saveErr) {
         console.error(`[Google Factory] Failed to persist refreshed token for company ${companyId}:`, saveErr);
       }

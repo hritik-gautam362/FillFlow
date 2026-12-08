@@ -14,24 +14,26 @@ export default function PrivacyPolicyPage() {
   const preparationDate = 'October 18, 2026';
 
   return (
-    <div className="min-h-screen flex flex-col bg-slate-950 text-slate-100 selection:bg-indigo-500 selection:text-white">
+    <div className="min-h-screen flex flex-col bg-[#060913] text-slate-100 selection:bg-purple-500 selection:text-white ambient-bg relative overflow-x-clip">
       <Navbar />
 
-      <main className="flex-1 py-12 md:py-20">
+      <main className="flex-1 py-12 md:py-20 relative z-10">
         <div className="mx-auto max-w-4xl px-4 sm:px-6 lg:px-8 space-y-12">
           
           {/* Header */}
-          <div className="space-y-4 border-b border-slate-800 pb-8">
+          <div className="space-y-4 border-b border-white/[0.08] pb-8">
             <Link
               href="/"
-              className="inline-flex items-center gap-1.5 text-xs text-indigo-400 hover:text-indigo-300 transition-colors"
+              className="inline-flex items-center gap-1.5 text-xs text-purple-400 hover:text-purple-300 transition-colors"
             >
               <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
               Back to Home
             </Link>
-            <div className="inline-flex items-center gap-2 rounded-full border border-indigo-500/30 bg-indigo-500/10 px-3 py-1 text-xs font-medium text-indigo-300">
-              <Shield className="h-3.5 w-3.5 text-indigo-400" aria-hidden="true" />
-              <span>Security & Compliance</span>
+            <div>
+              <div className="inline-flex items-center gap-2 rounded-full border border-purple-500/30 bg-purple-500/10 px-3 py-1 text-xs font-medium text-purple-300 shadow-sm shadow-purple-500/10">
+                <Shield className="h-3.5 w-3.5 text-purple-400" aria-hidden="true" />
+                <span>Security & Compliance</span>
+              </div>
             </div>
             <h1 className="text-3xl sm:text-4xl font-extrabold tracking-tight text-white">
               FillFlow Privacy Policy
@@ -39,7 +41,7 @@ export default function PrivacyPolicyPage() {
             <p className="text-sm text-slate-400">
               Draft for Review & Verification Preparation • Prepared: {preparationDate}
             </p>
-            <div className="rounded-lg bg-amber-500/10 border border-amber-500/30 p-3.5 text-xs text-amber-300 leading-relaxed">
+            <div className="rounded-2xl bg-amber-500/10 border border-amber-500/30 p-4 text-xs text-amber-200 leading-relaxed shadow-lg backdrop-blur-md">
               <strong>Pre-Publication Notice:</strong> This privacy policy documents the verified technical data handling, encryption, and deletion mechanisms implemented in the FillFlow repository. It is prepared as a draft for review and Google OAuth verification readiness. Formal legal publication and final effective date will take effect only upon authorized owner execution with the verified operating legal entity.
             </div>
           </div>

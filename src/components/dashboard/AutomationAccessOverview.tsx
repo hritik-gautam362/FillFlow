@@ -134,15 +134,16 @@ export function AutomationAccessOverview({ companyId }: AutomationAccessOverview
           return (
             <Card
               key={cfg.type}
-              className={`p-5 border transition-all flex flex-col justify-between ${isAccessActive
-                  ? 'border-slate-800 bg-slate-900/90 shadow-lg shadow-indigo-950/10'
-                  : 'border-slate-800/60 bg-slate-950/60 opacity-80'
-                }`}
+              className={`p-5 rounded-2xl border transition-all duration-200 flex flex-col justify-between ${
+                isAccessActive
+                  ? 'border-white/[0.08] bg-[#0c1222]/85 shadow-xl shadow-black/25 hover:border-white/15 hover:-translate-y-0.5'
+                  : 'border-white/[0.05] bg-[#080d1a]/60 opacity-80'
+              }`}
             >
               <div>
                 {/* Header: Icon + Badges */}
                 <div className="flex items-start justify-between gap-2 mb-3">
-                  <div className={`p-2 rounded-lg border ${cfg.color}`}>
+                  <div className={`p-2.5 rounded-xl border ${cfg.color} shadow-sm`}>
                     <Icon className="h-4 w-4" />
                   </div>
 
@@ -153,11 +154,11 @@ export function AutomationAccessOverview({ companyId }: AutomationAccessOverview
                         Checking...
                       </Badge>
                     ) : isAccessActive ? (
-                      <Badge variant="success" className="text-[10px] flex items-center gap-1 font-semibold">
+                      <Badge variant="success" className="text-[10px] flex items-center gap-1 font-semibold py-0.5 px-2.5">
                         <CheckCircle2 className="h-3 w-3" /> ACTIVE
                       </Badge>
                     ) : (
-                      <Badge variant="outline" className="text-[10px] flex items-center gap-1 text-slate-400 border-slate-700 bg-slate-900">
+                      <Badge variant="outline" className="text-[10px] flex items-center gap-1 text-slate-400 border-white/10 bg-slate-900/60 py-0.5 px-2.5">
                         <Lock className="h-3 w-3 text-amber-400" /> LOCKED
                       </Badge>
                     )}
@@ -166,25 +167,25 @@ export function AutomationAccessOverview({ companyId }: AutomationAccessOverview
                     {isAccessActive && !loading && (
                       <div>
                         {connStatus === 'connected' ? (
-                          <span className="text-[10px] text-emerald-400 font-medium flex items-center gap-1 bg-emerald-950/40 border border-emerald-500/20 px-2 py-0.5 rounded-full">
+                          <span className="text-[10px] text-emerald-300 font-medium flex items-center gap-1 bg-emerald-950/50 border border-emerald-500/25 px-2.5 py-0.5 rounded-full shadow-sm">
                             <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
                             Connected
                           </span>
                         ) : connStatus === 'pending' ? (
-                          <span className="text-[10px] text-sky-400 font-medium flex items-center gap-1 bg-sky-950/40 border border-sky-500/20 px-2 py-0.5 rounded-full">
+                          <span className="text-[10px] text-sky-300 font-medium flex items-center gap-1 bg-sky-950/50 border border-sky-500/25 px-2.5 py-0.5 rounded-full shadow-sm">
                             <span className="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse" />
                             Pending Setup
                           </span>
                         ) : connStatus === 'disconnected' ? (
-                          <span className="text-[10px] text-slate-400 font-medium flex items-center gap-1 bg-slate-900 border border-slate-700 px-2 py-0.5 rounded-full">
+                          <span className="text-[10px] text-slate-400 font-medium flex items-center gap-1 bg-slate-900/60 border border-white/10 px-2.5 py-0.5 rounded-full">
                             Disconnected
                           </span>
                         ) : connStatus === 'error' ? (
-                          <span className="text-[10px] text-rose-400 font-medium flex items-center gap-1 bg-rose-950/40 border border-rose-500/20 px-2 py-0.5 rounded-full">
+                          <span className="text-[10px] text-rose-300 font-medium flex items-center gap-1 bg-rose-950/50 border border-rose-500/25 px-2.5 py-0.5 rounded-full">
                             <AlertTriangle className="h-3 w-3" /> Error
                           </span>
                         ) : (
-                          <span className="text-[10px] text-amber-400/90 font-medium flex items-center gap-1 bg-amber-950/40 border border-amber-500/20 px-2 py-0.5 rounded-full">
+                          <span className="text-[10px] text-amber-300 font-medium flex items-center gap-1 bg-amber-950/50 border border-amber-500/25 px-2.5 py-0.5 rounded-full">
                             ⚠️ Not connected
                           </span>
                         )}
@@ -194,13 +195,13 @@ export function AutomationAccessOverview({ companyId }: AutomationAccessOverview
                 </div>
 
                 {/* Automation Info */}
-                <div className="space-y-1 mb-4">
+                <div className="space-y-1.5 mb-4">
                   <div className="flex items-center justify-between">
                     <h3 className="text-sm font-semibold text-white flex items-center gap-1.5">
                       {cfg.title}
                     </h3>
                     {cfg.type === 'email' && (
-                      <span className="text-[10px] font-medium text-indigo-300/90 bg-indigo-950/40 border border-indigo-500/30 px-2 py-0.5 rounded">
+                      <span className="text-[10px] font-medium text-purple-300 bg-purple-950/50 border border-purple-500/30 px-2 py-0.5 rounded-full">
                         {connection?.provider ? (connection.provider.toLowerCase() === 'google' ? 'Google' : 'Mailgun') : 'Google / Mailgun'}
                       </span>
                     )}
@@ -217,14 +218,14 @@ export function AutomationAccessOverview({ companyId }: AutomationAccessOverview
               </div>
 
               {/* Single Clear Primary Action */}
-              <div className="pt-3 border-t border-slate-800/80">
+              <div className="pt-3 border-t border-white/[0.08]">
                 {isAccessActive ? (
                   <Link href={cfg.manageHref} className="block w-full">
                     {isConnected ? (
                       <Button
                         variant="outline"
                         size="sm"
-                        className="w-full text-xs flex items-center justify-center gap-1.5 border-slate-700 bg-slate-800/60 hover:bg-slate-800"
+                        className="w-full text-xs flex items-center justify-center gap-1.5 border-white/10 bg-white/[0.04] hover:bg-white/[0.08] rounded-xl"
                       >
                         <Settings className="h-3.5 w-3.5 text-indigo-400" />
                         <span>Manage {cfg.title.replace(' Automation', '')}</span>
@@ -233,7 +234,7 @@ export function AutomationAccessOverview({ companyId }: AutomationAccessOverview
                       <Button
                         variant="glow"
                         size="sm"
-                        className="w-full text-xs flex items-center justify-center gap-1.5"
+                        className="w-full text-xs flex items-center justify-center gap-1.5 rounded-xl shadow-md"
                       >
                         <span>Connect {cfg.title.replace(' Automation', '')}</span>
                         <ArrowRight className="h-3.5 w-3.5" />

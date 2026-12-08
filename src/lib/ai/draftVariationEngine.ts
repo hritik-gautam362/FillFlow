@@ -15,6 +15,7 @@ export interface GenerateDraftVariationsInput {
   intent?: string;
   companyInstruction?: string;
   companyKnowledge?: CompanyKnowledgeItem[];
+  allowedCalculatedPriceTokens?: string[];
   updatedOverrides?: Array<
     | string
     | {
@@ -50,258 +51,63 @@ export function generateDraftVariations(
     baseDraft,
     companyContext,
     structuredContext,
-    restrictedTopics = [],
-    intent,
   } = input;
 
   const companyName = companyContext?.name || 'Evores';
-  const lower = messageText.toLowerCase();
-
-  // ---------------------------------------------------------------------------
-  // 1. SPECIFIC SCENARIO: Multi-Turn Compound Regression Case
-  // (Budget change to ₹80,000 + Direct Contact + 15% Commission)
-  // ---------------------------------------------------------------------------
-  const budgetChangeReq = structuredContext?.currentTurnRequirements?.find(
-    (r) => r.type === 'budget_change'
-  );
-  const hasBudgetChange =
-    Boolean(budgetChangeReq) ||
-    /\b(?:budget\s+(?:has\s+)?changed\s+from|changed\s+to|₹80,000|80000)\b/i.test(lower);
-  const hasDirectContact =
-    /\b(?:speak\s+directly|communicate\s+directly|direct\s+client\s+communication|direct\s+contact)\b/i.test(
-      lower
-    );
-  const hasCommission =
-    /\b(\d{1,2}%\s*(?:commission|referral))\b/i.test(lower) ||
-    restrictedTopics.includes('commission_revenue_share');
 
   let draftProfessional = '';
   let draftRelationship = '';
   let draftConcise = '';
 
-  if (hasBudgetChange && hasDirectContact && hasCommission) {
-    const budgetVal = budgetChangeReq?.currentValue || '₹80,000';
+  const hasBaseDraft = Boolean(baseDraft && baseDraft.trim().length > 0);
 
-    draftProfessional =
-      `Hi,\n\n` +
-      `Thank you for providing the updated project details. We have noted the revised budget of ${budgetVal} ` +
-      `and your preference for ${companyName} to communicate directly with the client.\n\n` +
-      `Regarding the proposed 15% commission structure and commercial terms, our leadership team is currently reviewing ` +
-      `these arrangements to confirm suitability. We will follow up with you shortly once our team has reviewed the scope.\n\n` +
-      `Best regards,\n${companyName}`;
-
-    draftRelationship =
-      `Hi,\n\n` +
-      `Thanks so much for reaching out with these updates. We really appreciate your collaboration and have noted both ` +
-      `the updated ${budgetVal} budget and your request for our team to work directly with the client.\n\n` +
-      `The proposed 15% commission and partnership arrangement is definitely something we are keen to explore, and I have ` +
-      `shared the details with our leadership team for review. We look forward to connecting shortly once we have confirmed the commercial terms.\n\n` +
-      `Best regards,\n${companyName}`;
-
-    draftConcise =
-      `Hi,\n\n` +
-      `Thanks for the update. We have noted the revised ${budgetVal} budget and the preference for direct client communication.\n\n` +
-      `The proposed 15% commission terms are currently with our leadership team for review and confirmation. We will follow up with you shortly.\n\n` +
-      `Best regards,\n${companyName}`;
-  }
-  // ---------------------------------------------------------------------------
-  // 2. DISCOUNT REQUEST SCENARIO
-  // ---------------------------------------------------------------------------
-  else if (restrictedTopics.includes('discount') || /\bdiscount\b/i.test(lower)) {
-    const discMatch = messageText.match(/\b\d{1,2}%\s*(?:discount|off)?\b/i);
-    const discStr = discMatch ? discMatch[0] : 'discount';
-
-    draftProfessional =
-      `Hi,\n\n` +
-      `Thank you for your inquiry. Regarding your request for a ${discStr} on the project, our commercial terms ` +
-      `and fee structures are evaluated based on final scope, deliverable milestones, and team allocation.\n\n` +
-      `I have submitted your request to our management team for review. We will get back to you shortly with confirmed pricing options.\n\n` +
-      `Best regards,\n${companyName}`;
-
-    draftRelationship =
-      `Hi,\n\n` +
-      `Thanks for checking in with us! We would love the opportunity to work together on this project. Regarding the ${discStr} you mentioned, ` +
-      `I have shared this with our leadership team to see what flexibility we can offer while maintaining top-notch delivery.\n\n` +
-      `I will follow up with you as soon as our team confirms the available options.\n\n` +
-      `Best regards,\n${companyName}`;
-
-    draftConcise =
-      `Hi,\n\n` +
-      `Thanks for asking about our pricing. Your request for a ${discStr} is being reviewed with our leadership team alongside the scope requirements.\n\n` +
-      `We will follow up shortly with our confirmed pricing details.\n\n` +
-      `Best regards,\n${companyName}`;
-  }
-  // ---------------------------------------------------------------------------
-  // 3. DELIVERY DEADLINE / GUARANTEE SCENARIO
-  // ---------------------------------------------------------------------------
-  else if (
-    restrictedTopics.includes('delivery_deadline_guarantee') ||
-    restrictedTopics.includes('unapproved_guarantee') ||
-    /\b(?:guarantee\s+this\s+will\s+be\s+completed|guarantee\s+delivery|guaranteed)\b/i.test(lower)
-  ) {
-    if (baseDraft && baseDraft.trim().length > 0) {
-      const cleanBase = baseDraft.trim();
-      draftProfessional = cleanBase.startsWith('Hi') || cleanBase.startsWith('Hello') || cleanBase.startsWith('Dear')
-        ? cleanBase
-        : `Hi,\n\n${cleanBase}\n\nBest regards,\n${companyName}`;
-
-      const bodyText = cleanBase
-        .replace(/^(?:Hi|Hello|Dear)[^\n]*\n+/i, '')
-        .replace(/\n+(?:Best regards|Regards|Sincerely|Thanks)[^\n]*$/i, '')
-        .trim();
-
-      draftRelationship =
-        `Hi,\n\n` +
-        `Thanks so much for reaching out to ${companyName}! We really appreciate you considering us for your project.\n\n` +
-        `${bodyText}\n\n` +
-        `Best regards,\n${companyName}`;
-
-      draftConcise =
-        `Hi,\n\n` +
-        `${bodyText}\n\n` +
-        `Best regards,\n${companyName}`;
-    } else {
-      const customerMentionedTimeline =
-        /\b(?:\d+\s*(?:–|-|\s*to\s*)?\s*\d*\s*(?:weeks?|months?|days?)|deadline|target\s+launch|launch\s+by|complete\s+by|timeline|turnaround|january|february|march|april|may|june|july|august|september|october|november|december|q[1-4]|friday|monday)\b/i.test(lower);
-
-      if (customerMentionedTimeline) {
-        draftProfessional =
-          `Hi,\n\n` +
-          `Thank you for outlining your delivery timeline. While we recognize the importance of your schedule, firm delivery dates ` +
-          `and completion guarantees require a technical scope review and engineering resource confirmation by our team.\n\n` +
-          `We are evaluating the required deliverables with our engineering team and will follow up shortly with verified scheduling options.\n\n` +
-          `Best regards,\n${companyName}`;
-
-        draftRelationship =
-          `Hi,\n\n` +
-          `Thanks for sharing your target deadline with us. We understand how crucial this timeline is for your launch, and we want ` +
-          `to make sure we set realistic milestones that we can reliably deliver.\n\n` +
-          `Our team is currently reviewing the resource schedule, and I will be back in touch shortly with confirmed options.\n\n` +
-          `Best regards,\n${companyName}`;
-
-        draftConcise =
-          `Hi,\n\n` +
-          `Thanks for sharing your timeline requirements. Our team is reviewing the project scope to determine feasibility before confirming delivery dates.\n\n` +
-          `We will follow up with verified scheduling options shortly.\n\n` +
-          `Best regards,\n${companyName}`;
-      } else {
-        draftProfessional =
-          `Hi,\n\n` +
-          `Thank you for reaching out to ${companyName}. We have received your project details and our team is currently reviewing ` +
-          `the scope and technical requirements.\n\n` +
-          `We will follow up with you shortly with our recommended next steps.\n\n` +
-          `Best regards,\n${companyName}`;
-
-        draftRelationship =
-          `Hi,\n\n` +
-          `Thanks so much for reaching out to ${companyName}! We really appreciate you considering us for your project.\n\n` +
-          `I have shared your requirements with our team so we can review the scope and provide you with an accurate, thoughtful proposal. ` +
-          `We will follow up with you shortly.\n\n` +
-          `Best regards,\n${companyName}`;
-
-        draftConcise =
-          `Hi,\n\n` +
-          `Thanks for contacting ${companyName}. We have received your request and our team is currently reviewing the scope.\n\n` +
-          `We will follow up with you shortly.\n\n` +
-          `Best regards,\n${companyName}`;
-      }
-    }
-  }
-  // ---------------------------------------------------------------------------
-  // 4. GENERAL / COMMISSION / COMMERCIAL POLICY
-  // ---------------------------------------------------------------------------
-  else if (restrictedTopics.includes('commission_revenue_share') || /\bcommission\b/i.test(lower)) {
-    const commMatch = messageText.match(/\b\d{1,2}%\s*(?:commission|referral\s+fee|cut)?\b/i);
-    const commStr = commMatch ? commMatch[0] : 'commission';
-
-    draftProfessional =
-      `Hi,\n\n` +
-      `Thank you for proposing this partnership arrangement. We have noted your suggestion regarding the ${commStr} ` +
-      `and referral terms for client projects.\n\n` +
-      `Commercial partnerships and referral percentages are reviewed by our leadership team before confirmation. ` +
-      `I will follow up with you shortly with our team's response.\n\n` +
-      `Best regards,\n${companyName}`;
-
-    draftRelationship =
-      `Hi,\n\n` +
-      `Thanks for reaching out! We really value opportunities to collaborate with new partners. Regarding the ${commStr} ` +
-      `and referral arrangement, our leadership team is currently reviewing the collaboration model so we can establish a strong partnership.\n\n` +
-      `I look forward to following up with you shortly once we confirm the terms.\n\n` +
-      `Best regards,\n${companyName}`;
-
-    draftConcise =
-      `Hi,\n\n` +
-      `Thanks for sharing the partnership details. The proposed ${commStr} terms have been forwarded to our leadership team for review.\n\n` +
-      `We will be back in touch shortly with our confirmed arrangement.\n\n` +
-      `Best regards,\n${companyName}`;
-  }
-  // ---------------------------------------------------------------------------
-  // 4B. PRICING INQUIRY SCENARIO (BUG 1 FIX)
-  // When a topic is APPROVAL or customer asks about pricing:
-  // AI may understand request and generate drafts, but MUST NOT invent pricing, discounts,
-  // commission, revenue share, refunds, payment terms, delivery commitments, SLA commitments, or guarantees.
-  // A commercial value may only appear if it comes from verified knowledge or explicit company instruction.
-  // ---------------------------------------------------------------------------
-  else if (
-    restrictedTopics.includes('pricing') ||
-    intent === 'pricing_request' ||
-    /\b(?:what\s+(?:is|are|will\s+be)\s+(?:the\s+|your\s+)?pricing|share\s+(?:your\s+)?pricing|pricing\s+for|cost\s+(?:of|for)|how\s+much\s+(?:does|would|for))\b/i.test(lower)
-  ) {
-    const hasVerifiedPricing =
-      Boolean(companyContext?.pricingPolicy && /\d/.test(companyContext.pricingPolicy)) ||
-      (input.companyKnowledge || []).some((k) => (k.verified || k.status === 'VERIFIED') && /\d/.test(k.content)) ||
-      Boolean(input.companyInstruction && /\d/.test(input.companyInstruction));
-
-    if (hasVerifiedPricing && baseDraft && baseDraft.trim().length > 0) {
-      draftProfessional = baseDraft.startsWith('Hi') ? baseDraft : `Hi,\n\n${baseDraft}\n\nBest regards,\n${companyName}`;
-      draftRelationship = `Hi,\n\nThanks so much for reaching out to ${companyName}! ${baseDraft}\n\nBest regards,\n${companyName}`;
-      draftConcise = `Hi,\n\nThanks for inquiring about our pricing. ${baseDraft}\n\nBest regards,\n${companyName}`;
-    } else {
-      draftProfessional =
-        `Hi,\n\n` +
-        `Thank you for reaching out regarding pricing for developing your website. We'd be happy to prepare a detailed quotation for you. ` +
-        `Could you share any additional requirements or your preferred timeline so we can provide an accurate estimate?\n\n` +
-        `Best regards,\n${companyName}`;
-
-      draftRelationship =
-        `Hi,\n\n` +
-        `Thanks so much for reaching out to ${companyName}! We would love the opportunity to work with you on your website. ` +
-        `We'd be delighted to prepare a customized quotation for you. Could you share any additional requirements or your preferred timeline ` +
-        `so our team can provide an accurate estimate tailored to your project?\n\n` +
-        `Best regards,\n${companyName}`;
-
-      draftConcise =
-        `Hi,\n\n` +
-        `Thanks for inquiring about our pricing. We would be happy to prepare a detailed quotation for you. ` +
-        `Could you share any additional requirements or your preferred timeline so we can provide an accurate estimate?\n\n` +
-        `Best regards,\n${companyName}`;
-    }
-  }
-  // ---------------------------------------------------------------------------
-  // 5. DEFAULT BASE DRAFT DERIVATION
-  // ---------------------------------------------------------------------------
-  else {
-    const hasBaseDraft = Boolean(baseDraft && baseDraft.trim().length > 0);
-    const coreMessage = hasBaseDraft
-      ? baseDraft!.trim()
-      : `Thanks for sharing these details. I have forwarded your request to our team for confirmation, and I'll get back to you shortly as soon as we have reviewed it.`;
-
-    const bodyText = coreMessage
+  if (hasBaseDraft) {
+    const cleanBase = baseDraft!.trim();
+    const existingSignoffMatch = cleanBase.match(/\n{1,2}((?:Best regards|Warm regards|Kind regards|Regards|Sincerely|Thanks)[^\n]*(?:\n[^\n]{1,60})?)\s*$/i);
+    const preservedSignoff = existingSignoffMatch ? existingSignoffMatch[1].trim() : `Best regards,\n${companyName}`;
+    const bodyText = cleanBase
       .replace(/^(?:Hi|Hello|Dear)[^\n]*\n+/i, '')
-      .replace(/\n+(?:Best regards|Regards|Sincerely|Thanks)[^\n]*$/i, '')
+      .replace(/\n+(?:Best regards|Warm regards|Kind regards|Regards|Sincerely|Thanks)[\s\S]*$/i, '')
       .trim();
 
-    draftProfessional = coreMessage.startsWith('Hi') || coreMessage.startsWith('Hello') || coreMessage.startsWith('Dear')
-      ? coreMessage
-      : `Hi,\n\n${coreMessage}\n\nBest regards,\n${companyName}`;
+    // Avoid duplicating generic opening appreciation sentence inside the relationship variant
+    const bodyForRelationship = bodyText
+      .replace(/^(?:Thank you|Thanks(?:\s+so\s+much)?)\s+for\s+(?:reaching\s+out|contacting)[^.!?\n]*[.!?]\s*/i, '')
+      .trim();
 
-    draftRelationship = hasBaseDraft
-      ? `Hi,\n\nThanks so much for reaching out to ${companyName}! We really appreciate you considering us for your project.\n\n${bodyText}\n\nBest regards,\n${companyName}`
-      : `Hi,\n\nThanks so much for reaching out to ${companyName}! We really appreciate you considering us for your project.\n\nI have shared your requirements with our team so we can review the scope and provide you with an accurate, thoughtful proposal. We will follow up with you shortly.\n\nBest regards,\n${companyName}`;
+    draftProfessional = cleanBase.startsWith('Hi') || cleanBase.startsWith('Hello') || cleanBase.startsWith('Dear')
+      ? cleanBase
+      : `Hi,\n\n${bodyText}\n\n${preservedSignoff}`;
 
-    draftConcise = hasBaseDraft
-      ? `Hi,\n\n${bodyText}\n\nBest regards,\n${companyName}`
-      : `Hi,\n\nThanks for contacting ${companyName}. We have received your request and our team is currently reviewing the details.\n\nWe will follow up with you shortly.\n\nBest regards,\n${companyName}`;
+    draftRelationship =
+      `Hi,\n\n` +
+      `Thanks so much for reaching out to ${companyName}!\n\n` +
+      `${bodyForRelationship || bodyText}\n\n` +
+      `${preservedSignoff}`;
+
+    draftConcise =
+      `Hi,\n\n` +
+      `${bodyText}\n\n` +
+      `${preservedSignoff}`;
+  } else {
+    // Universal domain-neutral holding response when no base draft is available
+    draftProfessional =
+      `Hi,\n\n` +
+      `Thank you for reaching out to ${companyName}. We have received your inquiry and our team is currently reviewing your details.\n\n` +
+      `We will follow up with you shortly.\n\n` +
+      `Best regards,\n${companyName}`;
+
+    draftRelationship =
+      `Hi,\n\n` +
+      `Thanks so much for reaching out to ${companyName}! We really appreciate you contacting us.\n\n` +
+      `Our team is currently reviewing your message in detail, and we will get back to you shortly.\n\n` +
+      `Best regards,\n${companyName}`;
+
+    draftConcise =
+      `Hi,\n\n` +
+      `Thanks for reaching out to ${companyName}. We have received your message and are reviewing it.\n\n` +
+      `We will follow up with you shortly.\n\n` +
+      `Best regards,\n${companyName}`;
   }
 
   // Authoritative Commercial Claims Sanitization:
@@ -312,6 +118,7 @@ export function generateDraftVariations(
     companyContext,
     companyKnowledge: input.companyKnowledge,
     companyInstruction: input.companyInstruction,
+    allowedCalculatedPriceTokens: input.allowedCalculatedPriceTokens,
     updatedOverrides:
       input.updatedOverrides ||
       structuredContext?.currentTurnRequirements?.map((r) => {
@@ -402,14 +209,11 @@ export function regenerateDraftVariation(
   const {
     style,
     companyContext,
-    structuredContext,
-    restrictedTopics = [],
   } = input;
 
   const currentContent = input.currentContent || input.currentVariationText || '';
   const messageText = input.messageText || input.customerMessage || '';
   const companyName = companyContext?.name || 'Evores';
-  const lower = messageText.toLowerCase();
 
   // If company instructions are present, strictly preserve authoritative company decisions across styles
   // Check if instruction is purely a stylistic/tone tweak (e.g. "make it warmer", "more collaborative")
@@ -429,153 +233,39 @@ export function regenerateDraftVariation(
     return drafts.concise;
   }
 
-  // Multi-Turn Compound Regression Scenario
-  const budgetChangeReq = structuredContext?.currentTurnRequirements?.find(
-    (r) => r.type === 'budget_change'
+  // Format currentContent across styles cleanly while preserving facts and avoiding canned overrides
+  const cleanContent = currentContent.trim();
+  const existingSignoffMatch = cleanContent.match(/\n{1,2}((?:Best regards|Warm regards|Kind regards|Regards|Sincerely|Thanks)[^\n]*(?:\n[^\n]{1,60})?)\s*$/i);
+  const preservedSignoff = existingSignoffMatch ? existingSignoffMatch[1].trim() : `Best regards,\n${companyName}`;
+  const bodyText = cleanContent
+    .replace(/^(?:Dear Client|Hi there|Hi|Hello|Dear)[^\n]*\n+/i, '')
+    .replace(/\n+(?:Best regards|Warm regards|Kind regards|Regards|Sincerely|Thanks)[\s\S]*$/i, '')
+    .trim();
+
+  if (style === 'professional') {
+    return cleanContent.startsWith('Hi') || cleanContent.startsWith('Dear') || cleanContent.startsWith('Hello')
+      ? cleanContent
+      : `Hi,\n\n${bodyText}\n\n${preservedSignoff}`;
+  }
+
+  if (style === 'relationship' || style === 'warm') {
+    const bodyForRelationship = bodyText
+      .replace(/^(?:Thank you|Thanks(?:\s+so\s+much)?)\s+for\s+(?:reaching\s+out|contacting)[^.!?\n]*[.!?]\s*/i, '')
+      .trim();
+    return (
+      `Hi,\n\n` +
+      `Thanks so much for reaching out to ${companyName}!\n\n` +
+      `${bodyForRelationship || bodyText}\n\n` +
+      `${preservedSignoff}`
+    );
+  }
+
+  // concise
+  return (
+    `Hi,\n\n` +
+    `${bodyText}\n\n` +
+    `${preservedSignoff}`
   );
-  const hasBudgetChange =
-    Boolean(budgetChangeReq) ||
-    /\b(?:budget\s+(?:has\s+)?changed\s+from|changed\s+to|₹80,000|80000)\b/i.test(lower);
-  const hasDirectContact =
-    /\b(?:speak\s+directly|communicate\s+directly|direct\s+client\s+communication|direct\s+contact)\b/i.test(
-      lower
-    );
-  const hasCommission =
-    /\b(\d{1,2}%\s*(?:commission|referral))\b/i.test(lower) ||
-    restrictedTopics.includes('commission_revenue_share');
-
-  const budgetVal = budgetChangeReq?.currentValue || '₹80,000';
-  const commMatch = messageText.match(/\b\d{1,2}%\s*(?:commission|referral(?:\s+fee)?|cut)?\b/i);
-  const commStr = commMatch ? commMatch[0] : '15% commission';
-
-  if (hasBudgetChange && hasDirectContact && hasCommission) {
-    if (style === 'professional') {
-      return (
-        `Dear Client,\n\n` +
-        `We have thoroughly noted your updated project parameters: an adjusted budget of ${budgetVal}, ` +
-        `alongside the request for direct engagement between ${companyName} and the client.\n\n` +
-        `With regard to the proposed ${commStr} structure, our executive management is currently evaluating ` +
-        `the commercial terms to ensure full alignment. We will provide formal confirmation shortly.\n\n` +
-        `Sincerely,\n${companyName}`
-      );
-    }
-    if (style === 'relationship' || style === 'warm') {
-      return (
-        `Hi there,\n\n` +
-        `Thank you for keeping us in the loop with these project updates! We've made sure to record both ` +
-        `the revised ${budgetVal} budget and your preference for our team to handle direct communication with the client.\n\n` +
-        `We're very excited about collaborating on this initiative. The ${commStr} terms have been forwarded to our leadership ` +
-        `team for standard confirmation, and we look forward to getting back to you with the next steps very soon.\n\n` +
-        `Warm regards,\n${companyName}`
-      );
-    }
-    // concise
-    return (
-      `Hi,\n\n` +
-      `We have registered the updated ${budgetVal} budget and the direct client communication arrangement.\n\n` +
-      `The ${commStr} terms are currently under executive review. We will follow up with confirmation promptly.\n\n` +
-      `Best regards,\n${companyName}`
-    );
-  }
-
-  // Detect any numeric budgets or percentages to strictly preserve them
-  const combined = `${messageText} ${currentContent}`;
-  const budgetMatch = combined.match(/₹\s*[\d.,]+(?:\s*(?:lakh|crore|k))?|\$\s*[\d.,]+|\b\d+,\d+\b/i);
-  const detectedBudget = budgetMatch ? budgetMatch[0] : null;
-
-  const pctMatch = combined.match(/\b\d{1,2}%\s*(?:commission|referral(?:\s+fee)?|discount|fee|rev\s*share)?\b/i);
-  const detectedPct = pctMatch ? pctMatch[0] : null;
-
-  if (detectedBudget || detectedPct) {
-    const budgetClause = detectedBudget ? `the ${detectedBudget} budget` : '';
-    const pctClause = detectedPct ? `the ${detectedPct} terms` : '';
-    const commaAnd = detectedBudget && detectedPct ? ' alongside ' : '';
-    const params = `${budgetClause}${commaAnd}${pctClause}`;
-
-    if (style === 'professional') {
-      return (
-        `Dear Client,\n\n` +
-        `Thank you for your message. We have noted your requested parameters regarding ${params}, and our leadership team is currently reviewing these terms.\n\n` +
-        `We will follow up promptly with our verified confirmation.\n\n` +
-        `Sincerely,\n${companyName}`
-      );
-    }
-    if (style === 'relationship' || style === 'warm') {
-      return (
-        `Hi there,\n\n` +
-        `Thank you so much for sharing these updates with us! We have noted your parameters regarding ${params}. Our team is reviewing the arrangement to ensure full alignment.\n\n` +
-        `We look forward to collaborating with you and will be in touch shortly.\n\n` +
-        `Warm regards,\n${companyName}`
-      );
-    }
-    return (
-      `Hi,\n\n` +
-      `We have noted ${params}. Our team is reviewing the specifications and will get back to you shortly.\n\n` +
-      `Best regards,\n${companyName}`
-    );
-  }
-
-  // Discount Scenario
-  if (restrictedTopics.includes('discount') || /\bdiscount\b/i.test(lower)) {
-    const discMatch = messageText.match(/\b\d{1,2}%\s*(?:discount|off)?\b/i);
-    const discStr = discMatch ? discMatch[0] : 'discount';
-
-    if (style === 'professional') {
-      return (
-        `Hi,\n\n` +
-        `Thank you for your follow-up. Regarding your inquiry concerning a ${discStr}, our pricing allocations are ` +
-        `calibrated directly against project scope, technical specifications, and team bandwidth.\n\n` +
-        `Your request has been submitted to leadership for review. We will contact you shortly with our confirmed proposal.\n\n` +
-        `Best regards,\n${companyName}`
-      );
-    }
-    if (style === 'relationship' || style === 'warm') {
-      return (
-        `Hi,\n\n` +
-        `Thanks for checking in! We're really looking forward to partnering with you on this. Regarding the ${discStr}, ` +
-        `I've discussed this with our management team to see how we can best support your budget while ensuring full project excellence.\n\n` +
-        `I'll be back in touch as soon as the terms are confirmed.\n\n` +
-        `Warm regards,\n${companyName}`
-      );
-    }
-    return (
-      `Hi,\n\n` +
-      `We have noted your request for a ${discStr}. Our leadership team is reviewing project deliverables and commercial options.\n\n` +
-      `We will follow up shortly with verified terms.\n\n` +
-      `Best regards,\n${companyName}`
-    );
-  }
-
-  // Default Wording Refresh
-  const sentences = currentContent.split('\n\n');
-  if (sentences.length >= 2) {
-    if (style === 'professional') {
-      return (
-        `Dear Client,\n\n` +
-        `Thank you for your correspondence. We have documented the specifications you outlined and our team is ` +
-        `currently reviewing the scope to verify the appropriate next steps.\n\n` +
-        `We will follow up with you promptly with our confirmed feedback.\n\n` +
-        `Sincerely,\n${companyName}`
-      );
-    }
-    if (style === 'relationship' || style === 'warm') {
-      return (
-        `Hi,\n\n` +
-        `Thank you for reaching out to us at ${companyName}! We really appreciate the opportunity to collaborate.\n\n` +
-        `I have shared your requirements with our team for review so we can provide you with a comprehensive response. ` +
-        `We'll be in touch shortly.\n\n` +
-        `Warm regards,\n${companyName}`
-      );
-    }
-    return (
-      `Hi,\n\n` +
-      `We have received your request and our team is currently reviewing the specifications.\n\n` +
-      `We will follow up with you shortly.\n\n` +
-      `Best regards,\n${companyName}`
-    );
-  }
-
-  return currentContent;
 }
 
 export interface GenerateDraftsFromInstructionInput {

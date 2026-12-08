@@ -208,9 +208,23 @@ export function generateContextualFallback(
   const CALENDAR_DATE_OR_TIME_REGEX =
     /\b(?:\d{1,2}(?::\d{2})?\s*(?:am|pm)\b(?:\s+on\s+(?:\d{1,2}(?:st|nd|rd|th)?\s+)?(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec|monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|today))?|\d{1,2}(?:st|nd|rd|th)?\s+(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)(?:\s+at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm))?|\d{1,2}(?::\d{2})?\s*(?:am|pm))\b/i;
 
+  // Strict check: Meeting scheduling requires explicit meeting or call terms.
+  // Delivery dates, order dates, bakery orders, or deadlines must NEVER be hijacked into meeting scheduling!
+  const hasExplicitMeetingKeyword =
+    /\b(?:call|meet|meeting|zoom|google\s+meet|calendar|phone|discussion|consultation)\b/i.test(lowerMsg);
+
+  const isOrderOrDeliveryOrProduct =
+    /\b(?:cake|cakes|bakery|cupcake|cupcakes|delivery|deliver|shipping|order|food|pricing|quote|how\s+much|cost|price|product|wedding\s+cake|event\s+date|guest\s+count)\b/i.test(lowerMsg) ||
+    Boolean(companyContext?.industry && /\b(?:bakery|food|confectionery|catering|restaurant|retail)\b/i.test(companyContext.industry)) ||
+    Boolean(history && history.some((m) => /\b(?:cake|bakery|cupcake|wedding\s+cake)\b/i.test(m.text)));
+
   const proposesMeetingTime =
-    CALENDAR_DATE_OR_TIME_REGEX.test(lowerMsg) ||
-    /\b(?:would\s+(?:around\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)?\s+work|would\s+(?:tomorrow|today|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\s+(?:at\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)?\s+work|what\s+time\s+works)\b/i.test(lowerMsg);
+    !isOrderOrDeliveryOrProduct &&
+    hasExplicitMeetingKeyword &&
+    (
+      CALENDAR_DATE_OR_TIME_REGEX.test(lowerMsg) ||
+      /\b(?:would\s+(?:around\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)?\s+work|would\s+(?:tomorrow|today|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\s+(?:at\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)?\s+work|what\s+time\s+works)\b/i.test(lowerMsg)
+    );
 
   const hasSchedulingPreCondition =
     /\b(?:before\s+(?:we\s+)?(?:schedule|meet|call|book)|prior\s+to\s+(?:scheduling|meeting))\b/i.test(lowerMsg);
@@ -224,6 +238,7 @@ export function generateContextualFallback(
     ));
 
   const isMeetingScheduling =
+    !isOrderOrDeliveryOrProduct &&
     !hasPreConditionQuestion &&
     (
       proposesMeetingTime ||
@@ -422,11 +437,37 @@ export function generateContextualFallback(
     nextQuestion = 'Could you let us know what specific key features or priorities you would like us to factor in for the initial build?';
     clientQuestionAnswered = `Addressed what can be provided for ${projectVal} within ${budgetVal}`;
   }
+  // Response Branch 1F: Product Inquiries & Product Purchase / Pricing Requests
+  else if (
+    cleanIntent.includes('product') ||
+    /\b(?:purchas(?:e|ing)|buy(?:ing)?)\s+(?:one\s+of\s+your\s+)?products?\b/i.test(lowerMsg) ||
+    /\bproduct\s+(?:catalog|catalogue|specifications|specs|details|pricing|price|availability)\b/i.test(lowerMsg) ||
+    (/\b(?:product|products)\b/i.test(lowerMsg) && /\b(?:details|price|pricing|cost|listed|website|specs|catalog|features)\b/i.test(lowerMsg))
+  ) {
+    const specificProductMatch = lowerMsg.match(/\b(?:for|about|of)\s+(?:the\s+)?([a-z0-9\s-]{3,30}?)(?:\s+(?:product|item|model|pricing|price|\?|$))/i);
+    const candidateProduct = specificProductMatch && !['your', 'one', 'each', 'the', 'this', 'any', 'our', 'all'].includes(specificProductMatch[1].trim().toLowerCase())
+      ? specificProductMatch[1].trim()
+      : null;
+
+    if (candidateProduct) {
+      replyText = `Hi,\n\nThanks for reaching out to ${companyName}. We would be glad to share the details and current pricing for ${candidateProduct}.\n\nOur team is checking our latest catalog and availability for ${candidateProduct} and will provide you with the confirmed specifications and pricing shortly.\n\nBest regards,\n${companyName}`;
+      nextQuestion = null;
+      clientQuestionAnswered = `Product information and pricing for ${candidateProduct}`;
+      baseReq.projectType = `Product Inquiry: ${candidateProduct}`;
+    } else {
+      replyText = `Hi,\n\nThanks for reaching out to ${companyName}. We would be happy to share our product details and current pricing with you.\n\nCould you please let us know which specific product you are interested in so we can provide you with the exact specifications and price?\n\nBest regards,\n${companyName}`;
+      nextQuestion = 'Could you please let us know which specific product you are interested in?';
+      clientQuestionAnswered = 'Product details and pricing guidance';
+      baseReq.projectType = 'Product Inquiry';
+    }
+  }
   // Response Branch 2: General Pricing / Quotation Inquiries (first turn non-scoping or quotation request)
   else if (
+    !cleanIntent.includes('product') &&
+    !/\b(?:product|products|purchas(?:e|ing))\b/i.test(lowerMsg) &&
     (cleanIntent.includes('pricing') || cleanIntent.includes('quote') || /\b(how\s+much|what\s+is\s+the\s+cost|what\s+is\s+the\s+price|pricing\?|cost\?|rates?|quotes?|quotation|rfp)\b/i.test(lowerMsg) || (/\b(cost|pricing)\b/i.test(lowerMsg) && !/\bpricing\s+(?:page|tier|table|toggle|comparison|section)\b/i.test(lowerMsg)))
   ) {
-    const projectPhrase = customerProject || baseReq.projectType ? ` your ${customerProject || baseReq.projectType}` : ' your project';
+    const projectPhrase = customerProject || (baseReq.projectType && !baseReq.projectType.toLowerCase().includes('product') && !baseReq.projectType.toLowerCase().includes('general') ? ` your ${baseReq.projectType}` : ' your project');
     if (hasActiveThreadHistory) {
       const modelVal = companyContext?.pricingModel || companyContext?.pricingPolicy;
       const pricingModelNote = modelVal ? ` We typically work on a ${modelVal.toLowerCase()}` : '';
@@ -473,8 +514,16 @@ export function generateContextualFallback(
     (history && history.some(m => /\b(?:cake|bakery|wedding\s+cake|catering)\b/i.test(m.text)))
   ) {
     const greeting = hasActiveThreadHistory ? 'Thanks for following up' : `Thanks for reaching out to ${companyName}`;
-    replyText = `Hi,\n\n${greeting}. We would love to help you with your custom order.\n\nCould you share your target event date, approximate guest count, and any specific flavor or design preferences you have in mind?\n\nBest regards,\n${companyName}`;
-    nextQuestion = 'Could you share your target event date, approximate guest count, and any specific flavor or design preferences you have in mind?';
+    const mentionsQuantity = /\b\d+\s*(?:kg|kilo|kilos|kilogram|kilograms|pieces?|box|boxes)\b/i.test(lowerMsg);
+    const mentionsDate = /\b(?:tomorrow|today|friday|saturday|sunday|monday|tuesday|wednesday|thursday|\d{1,2}(?:st|nd|rd|th)?)\b/i.test(lowerMsg);
+
+    if (mentionsQuantity && mentionsDate) {
+      replyText = `Hi,\n\n${greeting}. We have noted your order details. Could you please share your delivery address or preferred pickup time so we can finalize the booking for you?\n\nBest regards,\n${companyName}`;
+      nextQuestion = 'Could you please share your delivery address or preferred pickup time so we can finalize the booking for you?';
+    } else {
+      replyText = `Hi,\n\n${greeting}. We would love to help you with your custom order.\n\nCould you share your target event date, approximate guest count, and any specific flavor or design preferences you have in mind?\n\nBest regards,\n${companyName}`;
+      nextQuestion = 'Could you share your target event date, approximate guest count, and any specific flavor or design preferences you have in mind?';
+    }
     clientQuestionAnswered = 'Addressed bakery and custom cake inquiry';
     baseReq.projectType = 'Custom Bakery / Cake Order';
   }
@@ -499,24 +548,41 @@ export function generateContextualFallback(
     const hasKnownFeatures = (baseReq.features && baseReq.features.length > 0) || (structuredContext.facts.features && structuredContext.facts.features.length > 0);
     const isWebsiteInquiry = lowerMsg.includes('website') || baseReq.projectType?.toLowerCase().includes('website');
 
+    const industryLower = (companyContext?.industry || '').toLowerCase();
+    const isTechDomain = industryLower.includes('software') || industryLower.includes('it') || industryLower.includes('tech') || industryLower.includes('digital') || industryLower.includes('engineering') || industryLower.includes('cloud');
     const servicesText = (companyContext?.services || []).join(' ').toLowerCase();
     const hasCapability = servicesText.includes('software') || servicesText.includes('app') || servicesText.includes('development') || servicesText.includes('custom') || servicesText.includes('web');
 
-    const capabilityText = hasCapability
-      ? `Yes, we specialize in modern custom software and application development, including cross-platform mobile apps and web platforms.`
-      : `We provide custom engineering and digital development services tailored to your technical requirements.`;
-
+    let capabilityText: string;
     let nextStep: string;
-    if (connectsToCall) {
-      nextStep = isWebsiteInquiry
-        ? `We would be happy to discuss your website requirements and design preferences during our upcoming call.`
-        : `We would be happy to discuss your mobile app architecture and platform requirements during our upcoming call.`;
-    } else if (hasKnownFeatures || isWebsiteInquiry) {
-      const featureList = baseReq.features.length > 0 ? baseReq.features : structuredContext.facts.features;
-      const featureSummary = featureList.length > 0 ? ` including ${featureList.slice(0, 4).join(', ')}` : '';
-      nextStep = `We have noted your requirements${featureSummary}. To help us finalize the roadmap, could you share if you have existing brand assets or design references, or if we should factor branding into the scope as well?`;
+
+    if (isTechDomain || hasCapability) {
+      capabilityText = hasCapability
+        ? `Yes, we specialize in modern custom software and application development, including cross-platform mobile apps and web platforms.`
+        : `We provide custom engineering and digital development services tailored to your technical requirements.`;
+
+      if (connectsToCall) {
+        nextStep = isWebsiteInquiry
+          ? `We would be happy to discuss your website requirements and design preferences during our upcoming call.`
+          : `We would be happy to discuss your mobile app architecture and platform requirements during our upcoming call.`;
+      } else if (hasKnownFeatures || isWebsiteInquiry) {
+        const featureList = baseReq.features.length > 0 ? baseReq.features : structuredContext.facts.features;
+        const featureSummary = featureList.length > 0 ? ` including ${featureList.slice(0, 4).join(', ')}` : '';
+        nextStep = `We have noted your requirements${featureSummary}. To help us finalize the roadmap, could you share if you have existing brand assets or design references, or if we should factor branding into the scope as well?`;
+      } else {
+        nextStep = `Could you share what core features or target platforms (iOS, Android, or web) you are planning for this project?`;
+      }
     } else {
-      nextStep = `Could you share what core features or target platforms (iOS, Android, or web) you are planning for this project?`;
+      const servicesList = (companyContext?.services || []).join(', ');
+      capabilityText = servicesList
+        ? `Yes, we offer specialized services including ${servicesList} tailored to your requirements.`
+        : `We provide custom solutions tailored to your requirements.`;
+
+      if (connectsToCall) {
+        nextStep = `We would be happy to discuss your specific requirements in detail during our upcoming conversation.`;
+      } else {
+        nextStep = `Could you share more details about your specific requirements and goals?`;
+      }
     }
 
     replyText = `Hi,\n\n${greeting}. ${capabilityText}\n\n${nextStep}\n\nBest regards,\n${companyName}`;
@@ -524,9 +590,11 @@ export function generateContextualFallback(
       ? null
       : hasKnownFeatures || isWebsiteInquiry
       ? 'Could you share if you have existing brand assets or design references, or if we should factor branding into the scope as well?'
-      : 'Could you share what core features or target platforms you are planning for this project?';
-    clientQuestionAnswered = 'Addressed engineering and development capabilities';
-    baseReq.projectType = baseReq.projectType || (isWebsiteInquiry ? 'Modern Business Website' : 'Mobile Application Development');
+      : isTechDomain || hasCapability
+      ? 'Could you share what core features or target platforms you are planning for this project?'
+      : 'Could you share more details about your specific requirements and goals?';
+    clientQuestionAnswered = 'Addressed service capabilities';
+    baseReq.projectType = baseReq.projectType || (isWebsiteInquiry ? 'Modern Business Website' : isTechDomain ? 'Mobile Application Development' : 'Custom Services');
   }
   // Response Branch 3: Customer Support & Technical Issues
   else if (cleanIntent.includes('support') || /\b(having (?:an? )?(?:issue|problem|bug|trouble|error)|account (?:is )?locked|unable to log in|can't log in|cannot log in|system is down|technical support)\b/i.test(lowerMsg)) {
@@ -558,8 +626,12 @@ export function generateContextualFallback(
   // Response Branch 5: Negotiation & Discount Requests
   else if (cleanIntent.includes('negotiat') || /\b(budget.*tight|tight.*budget|any\s+flexibility|flexibility.*discount|discount.*initial\s+phase|is (?:the |this )?(?:price|fee|rate) negotiable|can you (?:reduce|lower) the (?:price|cost|fee|quote)|offer (?:a |any )?discount)\b/i.test(lowerMsg)) {
     const alreadyDiscussedNegotiation = (history || []).some(m => m.sender === 'agent' && /phasing\s+features|target\s+budget/i.test(m.text));
+    const industryLower = (companyContext?.industry || '').toLowerCase();
+    const isTechDomain = industryLower.includes('software') || industryLower.includes('it') || industryLower.includes('tech') || industryLower.includes('digital') || industryLower.includes('engineering') || industryLower.includes('cloud');
+    const phasedItem = isTechDomain ? 'delivering the core modules first' : 'fulfilling the core requirements first';
+
     if (alreadyDiscussedNegotiation || hasActiveThreadHistory) {
-      replyText = `Hi,\n\nThanks for following up with ${companyName}. We completely understand quarterly budget constraints and are always open to flexibility for the initial phase.\n\nWe could phase the rollout by delivering the core web portal first and scheduling subsequent modules for a later phase. Would that staged phasing structure work well for your team's timeline?\n\nBest regards,\n${companyName}`;
+      replyText = `Hi,\n\nThanks for following up with ${companyName}. We completely understand budget constraints and are always open to flexibility for the initial phase.\n\nWe could phase the scope by ${phasedItem} and scheduling subsequent requirements for a later phase. Would that staged phasing structure work well for your team's timeline?\n\nBest regards,\n${companyName}`;
       nextQuestion = "Would that staged phasing structure work well for your team's timeline?";
       clientQuestionAnswered = 'Phased scoping options and budget flexibility for initial phase';
     } else {

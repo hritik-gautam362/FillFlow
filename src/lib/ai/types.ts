@@ -22,6 +22,8 @@ export interface ExtractedRequirements {
   readyForBrief: boolean;
 }
 
+import { CompanyKnowledgeItem } from './permissionTypes';
+
 export interface CompanyContext {
   companyId?: string;
   name: string;
@@ -43,6 +45,8 @@ export interface CompanyContext {
   pricingPolicy?: string;
   pricingModel?: string;
   targetAudience?: string;
+  companyKnowledge?: CompanyKnowledgeItem[];
+  unverifiedKnowledge?: CompanyKnowledgeItem[];
 }
 
 

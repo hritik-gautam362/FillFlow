@@ -3,11 +3,19 @@ import { AutomationType, AutomationAccess } from '@prisma/client';
 
 export { AutomationType };
 
+export type IntegrationPermissionStatus =
+  | 'NOT_AUTHORIZED'
+  | 'PENDING_APPROVAL'
+  | 'APPROVED'
+  | 'DISABLED';
+
 export interface CompanyAutomationStatus {
   automationType: AutomationType;
   enabled: boolean;
+  permissionStatus: IntegrationPermissionStatus;
   activatedAt: Date | null;
   expiresAt: Date | null;
+  adminDisabled?: boolean;
 }
 
 export interface AutomationAccessCheckResult {
@@ -27,8 +35,9 @@ export const ALL_AUTOMATION_TYPES: AutomationType[] = [
 ];
 
 /**
- * Initializes default automation access records for a company if not present.
- * Web and Email are active by default; WhatsApp is locked by default.
+ * Initializes default automation access records for a company.
+ * SECURE BY DEFAULT: All integrations (Web, WhatsApp, Email) are locked (enabled = false)
+ * until explicitly authorized by a platform administrator.
  */
 export async function ensureDefaultAutomationAccess(companyId: string): Promise<void> {
   const now = new Date();
@@ -36,7 +45,6 @@ export async function ensureDefaultAutomationAccess(companyId: string): Promise<
   nextReset.setMonth(nextReset.getMonth() + 1);
 
   for (const type of ALL_AUTOMATION_TYPES) {
-    const isDefaultActive = type === AutomationType.web || type === AutomationType.email;
     await prisma.automationAccess.upsert({
       where: {
         companyId_automationType: {
@@ -48,8 +56,10 @@ export async function ensureDefaultAutomationAccess(companyId: string): Promise<
       create: {
         companyId,
         automationType: type,
-        enabled: isDefaultActive,
-        activatedAt: isDefaultActive ? now : null,
+        enabled: false,
+        adminDisabled: false,
+        quotaLocked: false,
+        activatedAt: null,
         nextResetAt: type === AutomationType.email ? nextReset : null,
       },
     });
@@ -74,11 +84,15 @@ export async function getAutomationAccess(
 }
 
 /**
- * Checks whether an automation is currently enabled and unexpired for a company.
- * Default behavior:
- * - Web Automation = ACTIVE (true)
- * - WhatsApp Automation = LOCKED (false)
- * - Email Automation = ACTIVE (true)
+ * Checks whether an automation is currently enabled and authorized by admin for a company.
+ * STRICT SECURITY:
+ * Returns TRUE only if:
+ * 1. Record exists.
+ * 2. access.enabled === true.
+ * 3. !access.adminDisabled.
+ * 4. !access.quotaLocked.
+ * 5. access.expiresAt is not passed.
+ * Returns FALSE for all other states (including first-time accounts without admin approval).
  */
 export async function isAutomationEnabled(
   companyId: string,
@@ -86,19 +100,15 @@ export async function isAutomationEnabled(
 ): Promise<boolean> {
   const access = await getAutomationAccess(companyId, automationType);
 
-  // If no record exists yet, apply platform baseline defaults
+  // If no record exists yet, initialize locked record and fail closed
   if (!access) {
-    if (automationType === AutomationType.web || automationType === AutomationType.email) {
-      // Lazy initialize default records in background
-      ensureDefaultAutomationAccess(companyId).catch((err) =>
-        console.error('[AutomationAccess] Error initializing default access:', err)
-      );
-      return true;
-    }
+    ensureDefaultAutomationAccess(companyId).catch((err) =>
+      console.error('[AutomationAccess] Error initializing default access:', err)
+    );
     return false;
   }
 
-  if (!access.enabled) {
+  if (!access.enabled || access.adminDisabled || access.quotaLocked) {
     return false;
   }
 
@@ -111,7 +121,7 @@ export async function isAutomationEnabled(
 }
 
 /**
- * Activates an automation for a company (Admin / Payment-activated).
+ * Activates an automation for a company (Platform Admin authorized).
  */
 export async function activateAutomation(
   companyId: string,
@@ -127,6 +137,7 @@ export async function activateAutomation(
     },
     update: {
       enabled: true,
+      adminDisabled: false,
       activatedAt: new Date(),
       expiresAt: expiresAt ?? null,
     },
@@ -134,6 +145,7 @@ export async function activateAutomation(
       companyId,
       automationType,
       enabled: true,
+      adminDisabled: false,
       activatedAt: new Date(),
       expiresAt: expiresAt ?? null,
     },
@@ -141,7 +153,7 @@ export async function activateAutomation(
 }
 
 /**
- * Deactivates an automation for a company.
+ * Deactivates / Revokes an automation for a company (Platform Admin action).
  */
 export async function deactivateAutomation(
   companyId: string,
@@ -156,11 +168,13 @@ export async function deactivateAutomation(
     },
     update: {
       enabled: false,
+      adminDisabled: true,
     },
     create: {
       companyId,
       automationType,
       enabled: false,
+      adminDisabled: true,
       activatedAt: null,
       expiresAt: null,
     },
@@ -168,8 +182,28 @@ export async function deactivateAutomation(
 }
 
 /**
- * Retrieves the status of all three platform automations for a company,
- * guaranteeing consistent representation of [web, whatsapp, email].
+ * Records a formal authorization request from a company user for admin review.
+ */
+export async function requestAutomationApproval(
+  companyId: string,
+  automationType: AutomationType
+): Promise<void> {
+  await prisma.automationQuotaAuditLog.create({
+    data: {
+      companyId,
+      automationType,
+      action: 'APPROVAL_REQUESTED',
+      details: {
+        requestedAt: new Date().toISOString(),
+      },
+    },
+  });
+}
+
+/**
+ * Retrieves the status and granular permission state of all platform automations for a company:
+ * [web, whatsapp, email].
+ * Evaluates permissionStatus into: 'APPROVED' | 'DISABLED' | 'PENDING_APPROVAL' | 'NOT_AUTHORIZED'.
  */
 export async function getCompanyAutomations(
   companyId: string
@@ -178,35 +212,69 @@ export async function getCompanyAutomations(
     where: { companyId },
   });
 
+  // Check recent approval requests to accurately report PENDING_APPROVAL
+  const recentRequests = await prisma.automationQuotaAuditLog.findMany({
+    where: {
+      companyId,
+      action: 'APPROVAL_REQUESTED',
+    },
+    orderBy: { createdAt: 'desc' },
+    take: 10,
+  });
+
+  const requestMap = new Set<AutomationType>();
+  for (const req of recentRequests) {
+    requestMap.add(req.automationType);
+  }
+
   const recordMap = new Map<AutomationType, AutomationAccess>();
   for (const r of records) {
     recordMap.set(r.automationType, r);
   }
 
+  const now = new Date();
+
   return ALL_AUTOMATION_TYPES.map((type) => {
     const r = recordMap.get(type);
+
     if (!r) {
-      const isDefaultActive = type === AutomationType.web || type === AutomationType.email;
       return {
         automationType: type,
-        enabled: isDefaultActive,
-        activatedAt: isDefaultActive ? new Date() : null,
+        enabled: false,
+        permissionStatus: 'NOT_AUTHORIZED' as IntegrationPermissionStatus,
+        activatedAt: null,
         expiresAt: null,
+        adminDisabled: false,
       };
     }
 
-    const isExpired = r.expiresAt ? new Date(r.expiresAt) <= new Date() : false;
+    const isExpired = r.expiresAt ? new Date(r.expiresAt) <= now : false;
+    const isApproved = r.enabled && !isExpired && !r.adminDisabled && !r.quotaLocked;
+
+    let permissionStatus: IntegrationPermissionStatus;
+    if (isApproved) {
+      permissionStatus = 'APPROVED';
+    } else if (r.adminDisabled || (!r.enabled && r.activatedAt !== null)) {
+      permissionStatus = 'DISABLED';
+    } else if (requestMap.has(type)) {
+      permissionStatus = 'PENDING_APPROVAL';
+    } else {
+      permissionStatus = 'NOT_AUTHORIZED';
+    }
+
     return {
       automationType: type,
-      enabled: r.enabled && !isExpired,
+      enabled: isApproved,
+      permissionStatus,
       activatedAt: r.activatedAt,
       expiresAt: r.expiresAt,
+      adminDisabled: r.adminDisabled,
     };
   });
 }
 
 /**
- * Reusable server-side guard for API routes.
+ * Reusable server-side guard for API routes and operations requiring admin-approved access.
  */
 export async function requireAutomationAccess(
   companyId: string,
@@ -217,15 +285,15 @@ export async function requireAutomationAccess(
   if (!enabled) {
     const formattedName =
       automationType === AutomationType.web
-        ? 'Web Automation'
+        ? 'Web Chat Automation'
         : automationType === AutomationType.whatsapp
         ? 'WhatsApp Automation'
-        : 'Email Automation';
+        : 'Gmail Email Automation';
 
     return {
       allowed: false,
       error: 'AUTOMATION_LOCKED',
-      message: `${formattedName} is not active for this company.`,
+      message: `${formattedName} has not been authorized by a platform administrator for this company.`,
       statusCode: 403,
     };
   }

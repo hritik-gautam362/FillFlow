@@ -81,12 +81,33 @@ export async function POST(request: NextRequest) {
       },
     });
 
-    // 3. Initialize default automation access (Web = ACTIVE, WhatsApp = LOCKED, Email = ACTIVE)
+    // 3. Initialize default automation access (Secure by default: Web, WhatsApp, and Email all locked until admin authorized)
     await ensureDefaultAutomationAccess(company.id);
 
     // 3b. Initialize default persistent AI permissions in PostgreSQL
     await ensureDefaultCompanyPermissionConfig(company.id).catch((err) =>
       console.warn('[Signup] Non-critical error initializing default AI permissions:', err)
+    );
+
+    // 3c. Initialize email connection record with explicit OFF activation until mandatory company info is completed
+    await prisma.automationConnection.upsert({
+      where: {
+        companyId_automationType: {
+          companyId: company.id,
+          automationType: 'email',
+        },
+      },
+      update: {},
+      create: {
+        companyId: company.id,
+        automationType: 'email',
+        status: 'not_connected',
+        metadata: {
+          automationEnabledByCompany: false,
+        },
+      },
+    }).catch((err) =>
+      console.warn('[Signup] Non-critical error initializing email connection defaults:', err)
     );
 
     // 4. Issue secure JWT session token

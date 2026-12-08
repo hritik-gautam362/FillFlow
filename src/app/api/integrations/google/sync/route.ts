@@ -1,17 +1,27 @@
 import { NextRequest } from 'next/server';
 import { requireCompanyAuth } from '@/lib/auth/session';
+import { requireAutomationAccess, AutomationType } from '@/lib/services/automationAccessService';
+import { getCompanyGmailCutoffDate } from '@/lib/services/automationConnectionService';
 import { getGoogleProviderForCompany } from '@/lib/services/email/emailProviderFactory';
-import { processInboundEmail, isMessageAlreadyProcessed } from '@/lib/services/email/emailInboundService';
-import { extractEmailAddress } from '@/lib/services/email/emailClassifier';
+import {
+  processInboundEmail,
+  getEmailReceivedTimestamp,
+} from '@/lib/services/email/emailInboundService';
+import { syncCompanyGmailMailbox } from '@/lib/services/email/gmailSyncService';
 import { successResponse, errorResponse, handleApiError } from '@/lib/api-response';
 
 export const dynamic = 'force-dynamic';
+export const maxDuration = 60;
 
 /**
  * POST /api/integrations/google/sync
- * Manually synchronizes unread Gmail messages for a connected company.
- * Filters out promotions, social, forums, updates, and sent messages.
- * Enforces strict idempotency before AI discovery and outbound replies.
+ * Synchronizes Gmail messages for a connected company starting strictly from the connection baseline.
+ * Enforces:
+ * 1. Connection-date restricted discovery: queries Gmail using `after:<connection_timestamp_in_unix_seconds>`.
+ * 2. Pre-fetch internalDate verification: checks candidate internalDate with format=minimal;
+ *    NEVER fetches message bodies for historical candidates.
+ * 3. History API checkpointing: resumes from stored historyId and safely advances cursor.
+ * 4. Separate observability counters for discovered, post-cutoff, rejected, enqueued, and analyzed emails.
  */
 export async function POST(request: NextRequest) {
   try {
@@ -25,70 +35,144 @@ export async function POST(request: NextRequest) {
     // Tenant isolation verification
     await requireCompanyAuth(companyId, request);
 
-    const provider = await getGoogleProviderForCompany(companyId);
+    // Verify email automation access is authorized by platform administrator
+    const accessCheck = await requireAutomationAccess(companyId, AutomationType.email);
+    if (!accessCheck.allowed) {
+      return errorResponse(
+        accessCheck.message || 'Email automation is not authorized for this workspace.',
+        403
+      );
+    }
 
-    // List unread messages
-    const accessToken = await provider.getValidAccessToken();
+    // Resolve connection cutoff timestamp (fail-closed if unknown)
+    const cutoffDate = await getCompanyGmailCutoffDate(companyId);
+    if (!cutoffDate) {
+      console.warn(`[Google Sync] Rejecting sync for company ${companyId}: Gmail connection timestamp is unrecorded.`);
+      return errorResponse(
+        'Gmail connection timestamp is unknown. Synchronization paused to prevent unverified historical ingestion.',
+        400
+      );
+    }
 
-    // If simulated: process all simulated emails provided in body or batch without single-email limit
-    if (accessToken.startsWith('sim-')) {
-      const simulatedInbounds = Array.isArray(body.messages)
-        ? body.messages
-        : Array.isArray(body.simulatedInbounds)
-        ? body.simulatedInbounds
-        : [
-            {
-              messageId: `sim-msg-${Date.now()}`,
-              sender: 'prospect@clientdomain.com',
-              senderName: 'David Lee',
-              recipient: 'connected-workspace@gmail.com',
-              subject: 'Enterprise AI Automation RFP',
-              text: 'Hello, our firm is evaluating AI customer support automation solutions. We have an allocated budget of ₹3,50,000 and target Q4 deployment. Could you share your technical discovery process?',
-              timestamp: Date.now(),
-              metadata: {
-                gmailMessageId: `sim-msg-${Date.now()}`,
-                gmailThreadId: `sim-thread-${Date.now()}`,
-              },
-            },
-          ];
+    // Handle explicitly provided test inbounds if supplied in body
+    if (Array.isArray(body.messages) || Array.isArray(body.simulatedInbounds)) {
+      const provider = await getGoogleProviderForCompany(companyId);
+      const explicitInbounds = [...(body.messages || body.simulatedInbounds)] as Array<{
+        messageId: string;
+        sender: string;
+        recipient: string;
+        subject: string;
+        text: string;
+        timestamp: number;
+        metadata?: Record<string, unknown>;
+      }>;
 
+      explicitInbounds.sort((a, b) => {
+        const tsA = getEmailReceivedTimestamp(a) ?? Number.MAX_SAFE_INTEGER;
+        const tsB = getEmailReceivedTimestamp(b) ?? Number.MAX_SAFE_INTEGER;
+        if (tsA !== tsB) return tsA - tsB;
+        return (a.messageId || '').localeCompare(b.messageId || '');
+      });
+
+      const emailsDiscovered = explicitInbounds.length;
+      let emailsEligiblePostCutoff = 0;
+      let historicalEmailsRejected = 0;
+      let emailsEnqueued = 0;
+      let emailsAnalyzed = 0;
+      let approvalItemsGenerated = 0;
       const processedResults = [];
-      for (const simulatedInbound of simulatedInbounds) {
+
+      for (const simulatedInbound of explicitInbounds) {
         simulatedInbound.metadata = {
           ...(simulatedInbound.metadata || {}),
           companyId,
         };
+
+        const emailTimestamp = getEmailReceivedTimestamp(simulatedInbound);
+        if (!emailTimestamp) {
+          historicalEmailsRejected++;
+          processedResults.push({
+            messageId: simulatedInbound.messageId,
+            status: 'invalid_internal_date',
+            error: 'Missing authoritative Gmail internalDate',
+            skipped: true,
+          });
+          continue;
+        }
+
+        if (emailTimestamp < cutoffDate.getTime()) {
+          historicalEmailsRejected++;
+          processedResults.push({
+            messageId: simulatedInbound.messageId,
+            status: 'skipped_before_connection_date',
+            classification: 'IRRELEVANT',
+            skipped: true,
+            replySent: false,
+          });
+          continue;
+        }
+
+        emailsEligiblePostCutoff++;
+        emailsEnqueued++;
+
         const result = await processInboundEmail(simulatedInbound, provider);
+        if (result.status === 'processed' || result.status === 'needs_review' || (result as { aiCalled?: boolean }).aiCalled) {
+          emailsAnalyzed++;
+        }
+        if (result.approvalRequired || Boolean(result.approvalItem)) {
+          approvalItemsGenerated++;
+        }
+
+        const isQueuedForApproval = Boolean(result.approvalRequired || result.approvalItem);
+        const isNeedsReview = result.status === 'needs_review' || isQueuedForApproval;
         processedResults.push({
           messageId: simulatedInbound.messageId,
-          status: result.status,
+          status: isNeedsReview ? 'needs_review' : result.status,
           classification: result.classification,
           leadId: result.leadId,
           briefCreated: result.briefCreated,
           replySent: result.replySent,
+          holdingResponseSent: Boolean(result.holdingResponseSent),
+          approvalRequired: isQueuedForApproval,
           skipped:
-            result.status === 'skipped_irrelevant' ||
-            result.status === 'duplicate_ignored' ||
-            result.replySent === false,
+            !isQueuedForApproval &&
+            !isNeedsReview &&
+            (result.status === 'skipped_irrelevant' ||
+              result.status === 'duplicate_ignored' ||
+              result.status === 'skipped_before_connection_date'),
         });
       }
 
-      const checkedCount = simulatedInbounds.length;
-      const repliedCount = processedResults.filter((r) => r.status === 'processed' && r.replySent === true).length;
-      const skippedCount = processedResults.filter((r) => r.skipped === true).length;
-      const failedCount = processedResults.filter(
-        (r) => r.status === 'error' || r.status === 'quota_locked' || r.status === 'automation_disabled'
-      ).length;
+      const holdingResponsesSent = processedResults.filter((r) => r.holdingResponseSent === true).length;
+
+      console.log(
+        '[Gmail Discovery Diagnostics]',
+        JSON.stringify({
+          companyId,
+          connectionCutoff: cutoffDate.toISOString(),
+          emailsDiscovered,
+          emailsEligiblePostCutoff,
+          historicalEmailsRejected,
+          emailsEnqueued,
+          emailsAnalyzed,
+          approvalItemsGenerated,
+          holdingResponsesSent,
+        })
+      );
 
       return successResponse(
         {
           syncedCount: processedResults.length,
           simulated: true,
           summary: {
-            checked: checkedCount,
-            replied: repliedCount,
-            skipped: skippedCount,
-            failed: failedCount,
+            checked: emailsDiscovered,
+            processed: processedResults.filter((r) => r.replySent === true).length,
+            replied: processedResults.filter((r) => r.replySent === true).length,
+            holdingResponsesSent,
+            approvalRequired: processedResults.filter((r) => r.approvalRequired).length,
+            skipped: processedResults.filter((r) => r.skipped).length,
+            needsReview: processedResults.filter((r) => r.status === 'needs_review' || r.approvalRequired).length,
+            failed: processedResults.filter((r) => r.status === 'error').length,
           },
           processed: processedResults,
         },
@@ -96,136 +180,21 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Safe query strategy: exclude promotions, social, updates, forums, spam, trash, and self-sent emails
-    const safeQuery = encodeURIComponent(
-      'in:inbox is:unread -category:promotions -category:social -category:updates -category:forums -from:me -is:spam -is:trash'
-    );
-
-    const messages: Array<{ id: string; threadId: string }> = [];
-    let pageToken: string | undefined = undefined;
-    let pageCount = 0;
-    const MAX_PAGES = 5;
-
-    do {
-      pageCount++;
-      const url: string = `https://gmail.googleapis.com/gmail/v1/users/me/messages?q=${safeQuery}&maxResults=20${
-        pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''
-      }`;
-      const listRes: Response = await fetch(url, {
-        headers: { Authorization: `Bearer ${accessToken}` },
-      });
-
-      if (!listRes.ok) {
-        const err = await listRes.text();
-        return errorResponse(`Failed to query Gmail messages: ${err}`, listRes.status);
-      }
-
-      const listData = (await listRes.json()) as { messages?: Array<{ id: string; threadId: string }>; nextPageToken?: string };
-      const pageMessages = listData.messages || [];
-      messages.push(...pageMessages);
-      pageToken = listData.nextPageToken;
-    } while (pageToken && pageCount < MAX_PAGES);
-
-    const processedResults = [];
-
-    for (const item of messages) {
-      try {
-        // 1. Pre-check idempotency on Gmail message ID before fetching details
-        const alreadyProcessed = await isMessageAlreadyProcessed(
-          item.id,
-          item.id,
-          companyId,
-          provider,
-          item.threadId
-        );
-
-        if (alreadyProcessed) {
-          console.log(`[Google Sync] Skipping already processed message ${item.id}`);
-          if (provider.markAsRead) {
-            await provider.markAsRead(item.id).catch(() => {});
-          }
-          processedResults.push({
-            messageId: item.id,
-            status: 'duplicate_ignored',
-            skipped: true,
-          });
-          continue;
-        }
-
-        const parsedEmail = await provider.fetchMessage(item.id);
-
-        // Ignore messages sent by ourselves
-        const cleanSender = extractEmailAddress(parsedEmail.sender);
-        const cleanRecipient = extractEmailAddress(parsedEmail.recipient);
-        const isSelfSent = Boolean(cleanSender && cleanRecipient && cleanSender === cleanRecipient);
-
-        if (isSelfSent) {
-          if (provider.markAsRead) {
-            await provider.markAsRead(item.id).catch(() => {});
-          }
-          processedResults.push({
-            messageId: item.id,
-            status: 'skipped_self',
-            skipped: true,
-          });
-          continue;
-        }
-
-        // Scope explicit companyId in parsed email metadata for multi-tenant isolation
-        parsedEmail.metadata = {
-          ...(parsedEmail.metadata || {}),
-          companyId,
-        };
-
-        const result = await processInboundEmail(parsedEmail, provider);
-        processedResults.push({
-          messageId: item.id,
-          status: result.status,
-          classification: result.classification,
-          leadId: result.leadId,
-          briefCreated: result.briefCreated,
-          replySent: result.replySent,
-          skipped:
-            result.status === 'skipped_irrelevant' ||
-            result.status === 'duplicate_ignored' ||
-            result.replySent === false,
-        });
-      } catch (procErr) {
-        console.error(`[Google Sync] Failed processing message ${item.id}:`, (procErr as Error).message);
-        processedResults.push({
-          messageId: item.id,
-          status: 'error',
-          errorMessage: (procErr as Error).message,
-        });
-      }
-    }
-
-    const checkedCount = messages.length;
-    const repliedCount = processedResults.filter((r) => r.status === 'processed' && r.replySent === true).length;
-    const skippedCount = processedResults.filter(
-      (r) =>
-        r.skipped === true ||
-        r.status === 'duplicate_ignored' ||
-        r.status === 'skipped_irrelevant' ||
-        r.status === 'skipped_self' ||
-        (r.status === 'processed' && r.replySent === false)
-    ).length;
-    const failedCount = processedResults.filter(
-      (r) => r.status === 'error' || r.status === 'quota_locked' || r.status === 'automation_disabled'
-    ).length;
-
-    const summary = {
-      checked: checkedCount,
-      replied: repliedCount,
-      skipped: skippedCount,
-      failed: failedCount,
-    };
+    // -------------------------------------------------------------------------
+    // STANDARD / LIVE DISCOVERY PIPELINE (Strict FIFO + Queue + History Cursor)
+    // -------------------------------------------------------------------------
+    const syncResult = await syncCompanyGmailMailbox({
+      companyId,
+      maxResults: 20,
+      triggerSource: 'manual',
+    });
 
     return successResponse(
       {
-        syncedCount: processedResults.length,
-        summary,
-        processed: processedResults,
+        syncedCount: syncResult.syncedCount,
+        summary: syncResult.summary,
+        diagnostics: syncResult.diagnostics,
+        processed: syncResult.processed,
       },
       200
     );

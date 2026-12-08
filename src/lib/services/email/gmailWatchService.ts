@@ -17,7 +17,14 @@ export function getGooglePubSubWebhookUrl(fallbackOrigin?: string): string {
     return process.env.NEXT_PUBLIC_GOOGLE_PUBSUB_WEBHOOK_URL.trim();
   }
 
-  const base = process.env.NEXT_PUBLIC_APP_URL || process.env.APP_URL;
+  const base =
+    process.env.NEXT_PUBLIC_APP_URL ||
+    process.env.APP_URL ||
+    (process.env.VERCEL_PROJECT_PRODUCTION_URL
+      ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
+      : process.env.VERCEL_URL
+      ? `https://${process.env.VERCEL_URL}`
+      : undefined);
   if (base) {
     return `${base.replace(/\/+$/, '')}/api/webhooks/google/pubsub`;
   }

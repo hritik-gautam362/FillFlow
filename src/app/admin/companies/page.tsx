@@ -78,14 +78,14 @@ export default function AdminCompaniesPage() {
   }, [fetchCompanies]);
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
+    <div className="min-h-screen bg-[#060913] text-slate-100 flex flex-col ambient-bg relative overflow-x-clip">
       <Navbar />
 
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6">
+      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6 relative z-10">
         {/* Header */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-800 pb-5">
-          <div className="flex items-center gap-3">
-            <div className="p-2.5 rounded-xl border border-purple-500/30 bg-purple-500/10 text-purple-400 shadow-md shadow-purple-950/20">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-white/[0.08] pb-5">
+          <div className="flex items-center gap-3.5">
+            <div className="p-3 rounded-2xl border border-purple-500/30 bg-purple-500/10 text-purple-400 shadow-lg shadow-purple-500/10">
               <Shield className="h-6 w-6" />
             </div>
             <div>
@@ -93,7 +93,7 @@ export default function AdminCompaniesPage() {
                 <h1 className="text-xl sm:text-2xl font-bold text-white tracking-tight">
                   Platform Administration
                 </h1>
-                <Badge variant="purple" className="text-[10px]">
+                <Badge variant="purple" className="text-[10px] rounded-full px-2.5 py-0.5">
                   platform_admin
                 </Badge>
               </div>
@@ -108,7 +108,7 @@ export default function AdminCompaniesPage() {
             size="sm"
             onClick={fetchCompanies}
             disabled={loading}
-            className="text-xs border-slate-700 bg-slate-900/60"
+            className="text-xs border-white/[0.1] bg-white/[0.03] hover:bg-white/[0.08] rounded-full px-4"
           >
             <RefreshCw className={`h-3.5 w-3.5 mr-1.5 ${loading ? 'animate-spin' : ''}`} />
             Refresh Workspaces
@@ -116,13 +116,13 @@ export default function AdminCompaniesPage() {
         </div>
 
         {error && (
-          <div className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-400 text-xs flex items-center justify-between">
+          <div className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-300 text-xs flex items-center justify-between">
             <div className="flex items-center gap-2">
-              <AlertCircle className="h-4 w-4 shrink-0" />
+              <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />
               <span>{error}</span>
             </div>
             <Link href="/login">
-              <Button variant="ghost" size="sm" className="text-xs text-rose-300 hover:text-white">
+              <Button variant="ghost" size="sm" className="text-xs text-rose-300 hover:text-white rounded-full">
                 Log In as Admin
               </Button>
             </Link>
@@ -130,26 +130,26 @@ export default function AdminCompaniesPage() {
         )}
 
         {/* Company Workspaces Table */}
-        <Card className="border border-slate-800 bg-slate-900/80 overflow-hidden shadow-xl">
-          <div className="p-4 border-b border-slate-800 flex items-center justify-between">
+        <Card className="rounded-2xl border border-white/[0.08] bg-[#0c1222]/80 backdrop-blur-xl overflow-hidden shadow-xl">
+          <div className="p-5 border-b border-white/[0.08] flex items-center justify-between">
             <h2 className="text-sm font-semibold text-white">Registered Workspaces ({companies.length})</h2>
             <span className="text-xs text-slate-400">Multi-tenant Company Directory</span>
           </div>
 
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs text-slate-300">
-              <thead className="bg-slate-950/60 text-slate-400 border-b border-slate-800">
+              <thead className="bg-[#050814]/80 text-slate-400 border-b border-white/[0.08]">
                 <tr>
-                  <th className="py-3 px-4 font-semibold">Workspace Name</th>
-                  <th className="py-3 px-4 font-semibold">Primary Contact</th>
-                  <th className="py-3 px-4 font-semibold">Web Access</th>
-                  <th className="py-3 px-4 font-semibold">WhatsApp Access</th>
-                  <th className="py-3 px-4 font-semibold">Email Access</th>
-                  <th className="py-3 px-4 font-semibold">Leads</th>
-                  <th className="py-3 px-4 font-semibold text-right">Actions</th>
+                  <th className="py-3.5 px-4 font-semibold">Workspace Name</th>
+                  <th className="py-3.5 px-4 font-semibold">Primary Contact</th>
+                  <th className="py-3.5 px-4 font-semibold">Web Access</th>
+                  <th className="py-3.5 px-4 font-semibold">WhatsApp Access</th>
+                  <th className="py-3.5 px-4 font-semibold">Email Access</th>
+                  <th className="py-3.5 px-4 font-semibold">Leads</th>
+                  <th className="py-3.5 px-4 font-semibold text-right">Actions</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/60">
+              <tbody className="divide-y divide-white/[0.06]">
                 {loading && companies.length === 0 ? (
                   <tr>
                     <td colSpan={7} className="py-8 text-center text-slate-500">
@@ -170,10 +170,10 @@ export default function AdminCompaniesPage() {
                     const emailStatus = c.automations.find((a) => a.automationType === 'email');
 
                     return (
-                      <tr key={c.id} className="hover:bg-slate-800/40 transition-colors">
+                      <tr key={c.id} className="hover:bg-white/[0.02] transition-colors">
                         <td className="py-3.5 px-4 font-medium text-white">
                           <div className="flex items-center gap-2">
-                            <Building2 className="h-4 w-4 text-indigo-400" />
+                            <Building2 className="h-4 w-4 text-purple-400" />
                             <span>{c.name}</span>
                           </div>
                           <div className="text-[10px] text-slate-500 font-mono mt-0.5">
@@ -276,7 +276,7 @@ export default function AdminCompaniesPage() {
                             <Button
                               variant="outline"
                               size="sm"
-                              className="text-xs h-7 px-2.5 border-slate-700 bg-slate-800/80 hover:bg-slate-700 text-indigo-300"
+                              className="text-xs h-7 px-3 border-white/[0.1] bg-white/[0.03] hover:bg-white/[0.08] text-purple-300 rounded-full"
                             >
                               Manage <ArrowRight className="h-3 w-3 ml-1" />
                             </Button>

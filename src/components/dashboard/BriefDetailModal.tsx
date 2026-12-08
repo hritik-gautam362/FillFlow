@@ -213,12 +213,12 @@ export function BriefDetailModal({
         )}
 
         {/* Navigation Tabs */}
-        <div className="flex border-b border-slate-800 gap-6 text-sm overflow-x-auto">
+        <div className="flex border-b border-white/[0.08] gap-4 sm:gap-6 text-xs sm:text-sm overflow-x-auto pb-px">
           <button
             onClick={() => setActiveTab('overview')}
-            className={`pb-3 font-medium transition-colors border-b-2 flex items-center gap-1.5 shrink-0 ${
+            className={`pb-3 font-medium transition-all duration-200 border-b-2 flex items-center gap-1.5 shrink-0 cursor-pointer ${
               activeTab === 'overview'
-                ? 'border-indigo-500 text-indigo-400'
+                ? 'border-indigo-400 text-indigo-300 font-semibold shadow-[0_2px_10px_rgba(99,102,241,0.3)]'
                 : 'border-transparent text-slate-400 hover:text-white'
             }`}
           >
@@ -227,9 +227,9 @@ export function BriefDetailModal({
 
           <button
             onClick={() => setActiveTab('conversation')}
-            className={`pb-3 font-medium transition-colors border-b-2 flex items-center gap-1.5 shrink-0 ${
+            className={`pb-3 font-medium transition-all duration-200 border-b-2 flex items-center gap-1.5 shrink-0 cursor-pointer ${
               activeTab === 'conversation'
-                ? 'border-indigo-500 text-indigo-400'
+                ? 'border-indigo-400 text-indigo-300 font-semibold shadow-[0_2px_10px_rgba(99,102,241,0.3)]'
                 : 'border-transparent text-slate-400 hover:text-white'
             }`}
           >
@@ -238,9 +238,9 @@ export function BriefDetailModal({
 
           <button
             onClick={() => setActiveTab('brief')}
-            className={`pb-3 font-medium transition-colors border-b-2 flex items-center gap-1.5 shrink-0 ${
+            className={`pb-3 font-medium transition-all duration-200 border-b-2 flex items-center gap-1.5 shrink-0 cursor-pointer ${
               activeTab === 'brief'
-                ? 'border-indigo-500 text-indigo-400'
+                ? 'border-purple-400 text-purple-300 font-semibold shadow-[0_2px_10px_rgba(168,85,247,0.3)]'
                 : 'border-transparent text-slate-400 hover:text-white'
             }`}
           >
@@ -250,9 +250,9 @@ export function BriefDetailModal({
           {brief && brief.features && brief.features.length > 0 && (
             <button
               onClick={() => setActiveTab('features')}
-              className={`pb-3 font-medium transition-colors border-b-2 flex items-center gap-1.5 shrink-0 ${
+              className={`pb-3 font-medium transition-all duration-200 border-b-2 flex items-center gap-1.5 shrink-0 cursor-pointer ${
                 activeTab === 'features'
-                  ? 'border-indigo-500 text-indigo-400'
+                  ? 'border-cyan-400 text-cyan-300 font-semibold shadow-[0_2px_10px_rgba(6,182,212,0.3)]'
                   : 'border-transparent text-slate-400 hover:text-white'
               }`}
             >
@@ -262,9 +262,9 @@ export function BriefDetailModal({
 
           <button
             onClick={() => setActiveTab('json')}
-            className={`pb-3 font-medium transition-colors border-b-2 flex items-center gap-1.5 shrink-0 ${
+            className={`pb-3 font-medium transition-all duration-200 border-b-2 flex items-center gap-1.5 shrink-0 cursor-pointer ${
               activeTab === 'json'
-                ? 'border-indigo-500 text-indigo-400'
+                ? 'border-indigo-400 text-indigo-300 font-semibold'
                 : 'border-transparent text-slate-400 hover:text-white'
             }`}
           >
@@ -317,8 +317,14 @@ export function BriefDetailModal({
                 <div className="space-y-2 text-xs">
                   <div className="flex items-center justify-between">
                     <span className="text-slate-400">Inbound Channel:</span>
-                    <Badge variant={lead.channel === 'whatsapp' ? 'success' : 'default'} className="text-[10px]">
-                      {lead.channel === 'whatsapp' ? 'WhatsApp' : lead.channel === 'web_chat' ? 'Web Chat' : 'Contact Form'}
+                    <Badge variant={lead.channel === 'whatsapp' ? 'success' : lead.channel === 'email' ? 'outline' : 'default'} className="text-[10px]">
+                      {lead.channel === 'whatsapp'
+                        ? 'WhatsApp'
+                        : lead.channel === 'web_chat'
+                          ? 'Web Chat'
+                          : lead.channel === 'email'
+                            ? 'Email'
+                            : 'Contact Form'}
                     </Badge>
                   </div>
                   <div className="flex items-center justify-between">
