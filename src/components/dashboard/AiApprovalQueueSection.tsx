@@ -16,6 +16,28 @@ interface AiApprovalQueueSectionProps {
  * All backend approval records, database structures, and API routes remain preserved.
  */
 export function AiApprovalQueueSection({ companyId }: AiApprovalQueueSectionProps) {
+  const [aiApprovalEnabled, setAiApprovalEnabled] = React.useState(false);
+
+  React.useEffect(() => {
+    if (!companyId) return;
+    let cancelled = false;
+    fetch(`/api/companies/${companyId}/automations/email/activation?t=${Date.now()}`, {
+      cache: 'no-store',
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json) => {
+        if (!cancelled && json?.success && typeof json.data?.aiApprovalEnabled === 'boolean') {
+          setAiApprovalEnabled(json.data.aiApprovalEnabled);
+        }
+      })
+      .catch(() => {
+        // Default false: AI Approval stays Coming Soon unless AI_APPROVAL_ENABLED=true
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [companyId]);
+
   if (!companyId) return null;
 
   return (
@@ -27,17 +49,25 @@ export function AiApprovalQueueSection({ companyId }: AiApprovalQueueSectionProp
           </div>
           <div className="space-y-1">
             <div className="flex items-center gap-2.5">
-              <h3 className="text-base font-semibold text-white">AI Approval — Coming Soon</h3>
+              <h3 className="text-base font-semibold text-white">
+                {aiApprovalEnabled ? 'AI Approval Queue' : 'AI Approval — Coming Soon'}
+              </h3>
               <Badge
                 variant="outline"
-                className="text-[10px] border-amber-500/40 bg-amber-500/10 text-amber-300 uppercase tracking-wider px-2"
+                className={`text-[10px] uppercase tracking-wider px-2 ${
+                  aiApprovalEnabled
+                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                    : 'border-amber-500/40 bg-amber-500/10 text-amber-300'
+                }`}
               >
                 <Clock className="h-3 w-3 mr-1" />
-                Coming Soon
+                {aiApprovalEnabled ? 'Feature Flag Enabled' : 'Coming Soon'}
               </Badge>
             </div>
             <p className="text-xs text-slate-400 leading-relaxed max-w-2xl">
-              AI Approval is temporarily unavailable in the simplified email automation workflow. Incoming non-advertisement emails are answered directly using your saved company information, while outbound pause, tenant isolation, and quota limits remain enforced.
+              {aiApprovalEnabled
+                ? 'AI_APPROVAL_ENABLED is enabled for this environment. Approval records remain stored in PostgreSQL.'
+                : 'AI Approval is temporarily unavailable in the simplified email automation workflow (AI_APPROVAL_ENABLED=false). Incoming non-advertisement emails are handled directly using your saved company information, while outbound pause, tenant isolation, and quota limits remain enforced.'}
             </p>
           </div>
         </div>

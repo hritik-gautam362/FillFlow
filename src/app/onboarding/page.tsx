@@ -7,6 +7,10 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { Logo } from '@/components/ui/Logo';
+import type {
+  CompanyAutomationReadiness,
+  CompanySectionKey,
+} from '@/lib/services/companyProfileCompletionService';
 import {
   Bot,
   Building2,
@@ -124,11 +128,14 @@ function OnboardingWizard() {
   const [profileDescription, setProfileDescription] = React.useState('');
   const [profileWebsite, setProfileWebsite] = React.useState('');
   const [profilePhone, setProfilePhone] = React.useState('');
+  const [profileSupportEmail, setProfileSupportEmail] = React.useState('');
   const [profileAddress, setProfileAddress] = React.useState('');
   const [profileCity, setProfileCity] = React.useState('');
   const [profileState, setProfileState] = React.useState('');
   const [profileCountry, setProfileCountry] = React.useState('');
   const [profileTimezone, setProfileTimezone] = React.useState('Asia/Kolkata');
+  const [serverReadiness, setServerReadiness] = React.useState<CompanyAutomationReadiness | null>(null);
+  const [updatingApplicableKey, setUpdatingApplicableKey] = React.useState<string | null>(null);
 
   // Step 3: Business Hours & Communication
   const [schedule, setSchedule] = React.useState<WeeklySchedule>(DEFAULT_SCHEDULE);
@@ -311,6 +318,10 @@ function OnboardingWizard() {
             setCommSignatureEnabled(Boolean(comp.communicationSettings.signatureEnabled));
             setProfileDescription(comp.communicationSettings.customGuidelines || '');
           }
+          setProfileSupportEmail(comp.supportEmail || activeUser?.email || '');
+          if (comp.readiness) {
+            setServerReadiness(comp.readiness as CompanyAutomationReadiness);
+          }
         }
       }
 
@@ -385,16 +396,20 @@ function OnboardingWizard() {
     if (e) e.preventDefault();
     if (!company?.id) return;
 
-    if (!profileName.trim()) {
+    if (!profileName.trim() || profileName.trim().length < 2) {
       setError('Company / Workspace name is required.');
       return;
     }
-    if (!profileIndustry.trim()) {
-      setError('Industry is required.');
+    if (!profileIndustry.trim() || profileIndustry.trim().length < 3) {
+      setError('Industry / business type is required.');
       return;
     }
-    if (!profileDescription.trim() && !profilePhone.trim() && !profileWebsite.trim() && !profileAddress.trim()) {
-      setError('Please provide a Company Description or at least one support contact detail (website, phone, or address).');
+    if (!profileDescription.trim() || profileDescription.trim().replace(/[^a-zA-Z0-9]/g, '').length < 12) {
+      setError('Please enter a meaningful Company Description & Main Business Activities (at least a descriptive sentence).');
+      return;
+    }
+    if (!profileSupportEmail.trim() && !profilePhone.trim() && !profileWebsite.trim() && !profileAddress.trim()) {
+      setError('Please provide a Customer Support Email or another contact detail (phone, website, or address).');
       return;
     }
 
@@ -410,6 +425,7 @@ function OnboardingWizard() {
           industry: profileIndustry.trim(),
           website: profileWebsite.trim() || null,
           phone: profilePhone.trim() || null,
+          supportEmail: profileSupportEmail.trim() || null,
           address: profileAddress.trim() || null,
           city: profileCity.trim() || null,
           state: profileState.trim() || null,
@@ -429,6 +445,10 @@ function OnboardingWizard() {
       const json = await res.json();
       if (!res.ok || !json.success) {
         throw new Error(json.error || 'Failed to update company profile.');
+      }
+
+      if (json.data?.readiness) {
+        setServerReadiness(json.data.readiness as CompanyAutomationReadiness);
       }
 
       setCompany((prev) => ({
@@ -514,6 +534,9 @@ function OnboardingWizard() {
       }
 
       setKnowledgeList((prev) => [json.data, ...prev]);
+      if (json.data?.readiness) {
+        setServerReadiness(json.data.readiness as CompanyAutomationReadiness);
+      }
       setNewKnowledgeTitle('');
       setNewKnowledgeContent('');
       setSuccessNotice('Knowledge entry added successfully!');
@@ -532,10 +555,41 @@ function OnboardingWizard() {
         method: 'DELETE',
       });
       if (res.ok) {
+        const json = await res.json().catch(() => null);
         setKnowledgeList((prev) => prev.filter((k) => k.id !== itemId));
+        if (json?.data?.readiness) {
+          setServerReadiness(json.data.readiness as CompanyAutomationReadiness);
+        }
       }
     } catch (err) {
       console.error('Failed to delete knowledge item:', err);
+    }
+  };
+
+  const handleToggleOnboardingSectionApplicable = async (key: CompanySectionKey) => {
+    if (!company?.id || !serverReadiness) return;
+    try {
+      setUpdatingApplicableKey(key);
+      setError(null);
+      const current = new Set<CompanySectionKey>(serverReadiness.notApplicableSections || []);
+      if (current.has(key)) current.delete(key);
+      else current.add(key);
+
+      const res = await fetch(`/api/companies/${company.id}/automations/email/activation`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          notApplicableSections: Array.from(current),
+        }),
+      });
+      const json = await res.json();
+      if (res.ok && json.success && json.data) {
+        setServerReadiness(json.data as CompanyAutomationReadiness);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update section applicability.');
+    } finally {
+      setUpdatingApplicableKey(null);
     }
   };
 
@@ -581,32 +635,65 @@ function OnboardingWizard() {
     )}&returnTo=/onboarding`;
   };
 
-  // Mandatory Company Dataset completeness evaluation before finishing setup
+  // Mandatory Company Dataset completeness derived from central server readiness (with local reactive guard)
   const datasetReadiness = React.useMemo(() => {
-    const prodCats = new Set(['services', 'service', 'products', 'product', 'packages', 'capabilities', 'company_capabilities', 'company', 'about', 'general', 'overview']);
-    const ruleCats = new Set(['pricing', 'pricing_rules', 'commercial', 'packages', 'plans', 'policies', 'policy', 'commercial_policies', 'delivery_policies', 'refunds', 'returns', 'shipping', 'terms', 'legal', 'communication', 'communication_preferences', 'custom_instructions', 'faq', 'faqs', 'support', 'customer_support', 'partnerships']);
+    if (serverReadiness) {
+      return {
+        isComplete: serverReadiness.companyInfoComplete,
+        missing: serverReadiness.missingRequirements,
+        completedCount: serverReadiness.completedRequiredCount,
+        totalApplicable: serverReadiness.applicableRequiredCount,
+      };
+    }
 
-    const hasName = profileName.trim().length > 0;
-    const hasDescOrContact =
-      profileDescription.trim().length > 0 ||
-      knowledgeList.some((k) => ['company', 'about', 'general', 'overview'].includes((k.category || '').toLowerCase())) ||
-      (profileIndustry.trim().length > 0 && Boolean(profileWebsite.trim() || profilePhone.trim() || profileAddress.trim()));
+    const prodCats = new Set(['services', 'service', 'products', 'product', 'packages', 'capabilities', 'company_capabilities', 'technologies', 'technology', 'portfolio']);
+    const priceCats = new Set(['pricing', 'pricing_rules', 'commercial', 'packages', 'plans']);
+    const polCats = new Set(['policies', 'policy', 'commercial_policies', 'delivery_policies', 'refunds', 'returns', 'shipping', 'terms', 'legal']);
+    const faqCats = new Set(['communication', 'communication_preferences', 'custom_instructions', 'faq', 'faqs', 'support', 'customer_support', 'partnerships']);
+
+    const hasDetails = profileName.trim().length >= 2 && profileIndustry.trim().length >= 3 && profileDescription.trim().length >= 12;
+    const hasSupport = Boolean(profileSupportEmail.trim() || profilePhone.trim() || profileWebsite.trim() || profileAddress.trim());
     const hasProducts = knowledgeList.some((k) => prodCats.has((k.category || '').toLowerCase()));
-    const hasPricingOrPolicies =
-      knowledgeList.some((k) => ruleCats.has((k.category || '').toLowerCase())) ||
-      profileDescription.trim().length > 0;
+    const hasPricing = knowledgeList.some((k) => priceCats.has((k.category || '').toLowerCase()));
+    const hasPolicies = knowledgeList.some((k) => polCats.has((k.category || '').toLowerCase()));
+    const hasFaqs = knowledgeList.some((k) => faqCats.has((k.category || '').toLowerCase()));
 
     const missing: string[] = [];
-    if (!hasName) missing.push('Company Name (Step 2)');
-    if (!hasDescOrContact) missing.push('Company Description or Contact Details (Step 2)');
-    if (!hasProducts) missing.push('At least one Products & Services or Company Details entry (Step 4)');
-    if (!hasPricingOrPolicies) missing.push('At least one Pricing, Policies, or FAQ entry (Step 4)');
+    if (!hasDetails) missing.push('Company Details (Step 2)');
+    if (!hasProducts) missing.push('Products & Services (Step 4)');
+    if (!hasPricing) missing.push('Pricing (Step 4)');
+    if (!hasPolicies) missing.push('Policies (Step 4)');
+    if (!hasFaqs) missing.push('FAQs (Step 4)');
+    if (!hasSupport) missing.push('Support Information (Step 2)');
 
     return {
       isComplete: missing.length === 0,
       missing,
+      completedCount: 6 - missing.length,
+      totalApplicable: 6,
     };
-  }, [profileName, profileIndustry, profileDescription, profileWebsite, profilePhone, profileAddress, knowledgeList]);
+  }, [serverReadiness, profileName, profileIndustry, profileDescription, profileSupportEmail, profileWebsite, profilePhone, profileAddress, knowledgeList]);
+
+  // Step 4 Continue Gate: Enforce all Step 4 required/applicable knowledge sections
+  const handleStep4Continue = () => {
+    const step4Missing = serverReadiness
+      ? serverReadiness.sections
+          .filter(
+            (s) =>
+              s.status === 'missing' &&
+              (s.key === 'productsAndServices' || s.key === 'pricing' || s.key === 'policies' || s.key === 'faqs')
+          )
+          .map((s) => s.label)
+      : datasetReadiness.missing.filter((m) => m.includes('Step 4'));
+
+    if (step4Missing.length > 0) {
+      setError(
+        `Please complete the remaining company dataset sections (or mark optional Pricing, Policies, or FAQs as Not Applicable): ${step4Missing.join(', ')}.`
+      );
+      return;
+    }
+    navigateToStep(5);
+  };
 
   // Step 7: Finish Setup
   const handleFinishSetup = async () => {
@@ -905,7 +992,7 @@ function OnboardingWizard() {
 
                 <div>
                   <label className="block text-xs font-medium text-slate-300 mb-1">
-                    Business Phone (Optional)
+                    Business Phone (Contact)
                   </label>
                   <Input
                     type="text"
@@ -913,6 +1000,20 @@ function OnboardingWizard() {
                     onChange={(e) => setProfilePhone(e.target.value)}
                     placeholder="+91 98765 43210"
                     className="bg-slate-950 border-slate-800 text-sm"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-300 mb-1">
+                    Customer Support Email <span className="text-rose-400">*</span>
+                  </label>
+                  <Input
+                    type="email"
+                    value={profileSupportEmail}
+                    onChange={(e) => setProfileSupportEmail(e.target.value)}
+                    placeholder="support@yourcompany.com"
+                    className="bg-slate-950 border-slate-800 text-sm"
+                    required
                   />
                 </div>
 
@@ -1199,9 +1300,75 @@ function OnboardingWizard() {
                   Teach FillFlow
                 </h2>
                 <p className="text-xs text-slate-400 mt-1">
-                  FillFlow uses your saved Company Dataset as the single source of truth for automated email replies. Add at least your Products &amp; Services plus Pricing, Policies, or Customer FAQs before finishing setup.
+                  FillFlow uses your saved Company Dataset as the single source of truth for automated replies. Add your required offerings, and complete applicable Pricing, Policies, and FAQs (or mark inapplicable sections as Not Applicable).
                 </p>
               </div>
+
+              {serverReadiness && (
+                <div className="p-3.5 rounded-xl border border-slate-800 bg-slate-950/60 space-y-2.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-white">
+                      Required Dataset Progress: {serverReadiness.completedRequiredCount}/{serverReadiness.applicableRequiredCount} sections
+                    </span>
+                    <span className="text-slate-400">{serverReadiness.completionPercentage}% complete</span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {serverReadiness.sections
+                      .filter((s) => s.key === 'productsAndServices' || s.key === 'pricing' || s.key === 'policies' || s.key === 'faqs')
+                      .map((sec) => (
+                        <div
+                          key={sec.key}
+                          onClick={() => setNewKnowledgeCategory(sec.recommendedCategory)}
+                          className={`p-2.5 rounded-lg border text-xs cursor-pointer transition-colors flex items-center justify-between gap-2 ${
+                            sec.status === 'completed'
+                              ? 'border-emerald-500/30 bg-emerald-950/15'
+                              : sec.status === 'not_applicable'
+                                ? 'border-slate-800 bg-slate-900/50 opacity-75'
+                                : 'border-amber-500/30 bg-amber-950/15 hover:border-amber-400/60'
+                          }`}
+                        >
+                          <div>
+                            <div className="font-semibold text-white">{sec.label}</div>
+                            <div className="text-[11px] text-slate-400">
+                              {sec.status === 'completed'
+                                ? `${sec.itemCount} item(s) saved`
+                                : sec.status === 'not_applicable'
+                                  ? 'Marked not applicable'
+                                  : 'Click to select & add'}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {sec.canMarkNotApplicable && sec.status !== 'completed' && (
+                              <button
+                                type="button"
+                                disabled={updatingApplicableKey === sec.key}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleToggleOnboardingSectionApplicable(sec.key);
+                                }}
+                                className="text-[10px] underline text-slate-400 hover:text-white"
+                              >
+                                {sec.status === 'not_applicable' ? 'Mark required' : 'Not applicable'}
+                              </button>
+                            )}
+                            <Badge
+                              variant="outline"
+                              className={`text-[10px] py-0 px-1.5 ${
+                                sec.status === 'completed'
+                                  ? 'border-emerald-500/30 text-emerald-300'
+                                  : sec.status === 'not_applicable'
+                                    ? 'border-slate-700 text-slate-400'
+                                    : 'border-amber-500/30 text-amber-300'
+                              }`}
+                            >
+                              {sec.status === 'completed' ? 'Done' : sec.status === 'not_applicable' ? 'N/A' : 'Required'}
+                            </Badge>
+                          </div>
+                        </div>
+                      ))}
+                  </div>
+                </div>
+              )}
 
               {/* Add Knowledge Form */}
               <form
@@ -1241,6 +1408,7 @@ function OnboardingWizard() {
                       <option value="pricing">Pricing</option>
                       <option value="policies">Policies (Refunds, Returns, Terms)</option>
                       <option value="communication">Customer Communication &amp; FAQs</option>
+                      <option value="faq">FAQs</option>
                       <option value="partnerships">Partnerships</option>
                     </select>
                   </div>
@@ -1334,15 +1502,7 @@ function OnboardingWizard() {
                 <div className="flex items-center gap-3">
                   <Button
                     type="button"
-                    variant="ghost"
-                    onClick={() => navigateToStep(5)}
-                    className="text-xs text-slate-400 hover:text-white"
-                  >
-                    Skip for now
-                  </Button>
-                  <Button
-                    type="button"
-                    onClick={() => navigateToStep(5)}
+                    onClick={handleStep4Continue}
                     className="bg-indigo-600 hover:bg-indigo-500 text-white font-medium"
                   >
                     Continue
@@ -1959,10 +2119,12 @@ function OnboardingWizard() {
                           : 'bg-amber-500/20 text-amber-400'
                       }`}
                     >
-                      {knowledgeList.length > 0 && datasetReadiness.isComplete ? '✓' : '!'}
+                      {datasetReadiness.isComplete ? '✓' : '!'}
                     </div>
                     <div>
-                      <p className="font-semibold text-slate-200">Mandatory Company Dataset</p>
+                      <p className="font-semibold text-slate-200">
+                        Mandatory Company Dataset ({datasetReadiness.completedCount}/{datasetReadiness.totalApplicable} sections)
+                      </p>
                       <p className="text-slate-400">
                         {datasetReadiness.isComplete
                           ? `${knowledgeList.length} verified item(s) saved in PostgreSQL`
@@ -2059,8 +2221,8 @@ function OnboardingWizard() {
                 <Button
                   type="button"
                   onClick={handleFinishSetup}
-                  disabled={savingStep}
-                  className="bg-gradient-to-r from-emerald-600 to-indigo-600 hover:from-emerald-500 hover:to-indigo-500 text-white font-medium px-6 py-2 shadow-lg shadow-indigo-600/20"
+                  disabled={savingStep || !datasetReadiness.isComplete}
+                  className="bg-gradient-to-r from-emerald-600 to-indigo-600 hover:from-emerald-500 hover:to-indigo-500 text-white font-medium px-6 py-2 shadow-lg shadow-indigo-600/20 disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   {savingStep ? 'Finalizing Setup...' : 'Finish Setup & Launch Dashboard'}
                   <ArrowRight className="h-4 w-4 ml-2" />

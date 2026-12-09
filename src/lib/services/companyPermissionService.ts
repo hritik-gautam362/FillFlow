@@ -470,12 +470,26 @@ export async function updateCompanyPermissionConfig(
 
     if (connection) {
       const currentMeta = (connection.metadata as Record<string, unknown>) || {};
-      const updatedMeta = {
+      const nowIso = new Date().toISOString();
+      const wasPaused = Boolean(currentConfig.outboundPaused);
+      const isNowPaused = Boolean(newConfig.outboundPaused);
+      const isAutomationActive = Boolean(
+        connection.automationEnabled === true || currentMeta.automationEnabledByCompany === true
+      );
+
+      const updatedMeta: Record<string, unknown> = {
         ...currentMeta,
         aiPermissions: newConfig,
         aiAutonomyMode: newConfig.autonomyMode,
-        aiOutboundPaused: newConfig.outboundPaused,
+        aiOutboundPaused: isNowPaused,
         aiKnowledge: newConfig.knowledge,
+        ...(isNowPaused && !wasPaused ? { outboundPausedAt: nowIso } : {}),
+        ...(!isNowPaused && wasPaused
+          ? {
+              outboundResumedAt: nowIso,
+              ...(isAutomationActive ? { automationActivatedAt: nowIso } : {}),
+            }
+          : {}),
       };
 
       await prisma.automationConnection.update({

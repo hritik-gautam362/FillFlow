@@ -22,7 +22,6 @@ import {
   Sparkles,
   BookOpen,
   Plus,
-  Check,
   CheckCircle2,
   Trash2,
   Lock,
@@ -32,6 +31,8 @@ import {
   Lightbulb,
   Pencil,
 } from 'lucide-react';
+import { notifyCompanyReadinessUpdated } from '@/components/dashboard/CompanyReadinessBanner';
+import type { CompanyAutomationReadiness } from '@/lib/services/companyProfileCompletionService';
 
 interface AiControlCenterSectionProps {
   companyId: string;
@@ -250,6 +251,7 @@ export function AiControlCenterSection({ companyId }: AiControlCenterSectionProp
 
   // User feedback notification
   const [feedbackMessage, setFeedbackMessage] = React.useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [readiness, setReadiness] = React.useState<CompanyAutomationReadiness | null>(null);
 
   // Teach AI review modal state
   const [selectedSuggestion, setSelectedSuggestion] = React.useState<TeachAiSuggestion | null>(null);
@@ -265,7 +267,12 @@ export function AiControlCenterSection({ companyId }: AiControlCenterSectionProp
 
       if (ctrlRes.ok) {
         const cJson = await ctrlRes.json();
-        if (cJson.success) setConfig(cJson.data);
+        if (cJson.success) {
+          setConfig(cJson.data);
+          if (cJson.data?.readiness) {
+            setReadiness(cJson.data.readiness as CompanyAutomationReadiness);
+          }
+        }
       }
       if (knowRes.ok) {
         const kJson = await knowRes.json();
@@ -286,6 +293,48 @@ export function AiControlCenterSection({ companyId }: AiControlCenterSectionProp
     if (companyId) loadData();
   }, [companyId, loadData]);
 
+  React.useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const cat = params.get('addKnowledge');
+    if (cat) {
+      setActiveTab('knowledge');
+      setNewCategory(cat as CompanyKnowledgeCategory);
+      setIsAddKnowledgeOpen(true);
+    }
+
+    const onOpenAdd = (evt: Event) => {
+      const detail = (evt as CustomEvent<{ category?: string }>).detail;
+      setActiveTab('knowledge');
+      if (detail?.category) {
+        setNewCategory(detail.category as CompanyKnowledgeCategory);
+      }
+      setIsAddKnowledgeOpen(true);
+    };
+
+    const onReadinessSync = async () => {
+      if (!companyId) return;
+      try {
+        const res = await fetch(`/api/companies/${companyId}/automations/email/activation?t=${Date.now()}`, {
+          cache: 'no-store',
+        });
+        if (res.ok) {
+          const j = await res.json();
+          if (j.success && j.data) setReadiness(j.data as CompanyAutomationReadiness);
+        }
+      } catch {
+        // Ignore transient fetch issue
+      }
+    };
+
+    window.addEventListener('fillflow:open-add-knowledge', onOpenAdd as EventListener);
+    window.addEventListener('fillflow:company-readiness-updated', onReadinessSync);
+    return () => {
+      window.removeEventListener('fillflow:open-add-knowledge', onOpenAdd as EventListener);
+      window.removeEventListener('fillflow:company-readiness-updated', onReadinessSync);
+    };
+  }, [companyId]);
+
   // Handle Autonomy Mode change
   const handleSetAutonomyMode = async (mode: AIAutonomyMode) => {
     if (!config) return;
@@ -297,7 +346,11 @@ export function AiControlCenterSection({ companyId }: AiControlCenterSectionProp
       });
       if (res.ok) {
         const json = await res.json();
-        if (json.success) setConfig(json.data);
+        if (json.success) {
+          setConfig(json.data);
+          if (json.data?.readiness) setReadiness(json.data.readiness as CompanyAutomationReadiness);
+          notifyCompanyReadinessUpdated();
+        }
       }
     } catch (err) {
       console.error('Failed to update autonomy mode:', err);
@@ -316,7 +369,11 @@ export function AiControlCenterSection({ companyId }: AiControlCenterSectionProp
       });
       if (res.ok) {
         const json = await res.json();
-        if (json.success) setConfig(json.data);
+        if (json.success) {
+          setConfig(json.data);
+          if (json.data?.readiness) setReadiness(json.data.readiness as CompanyAutomationReadiness);
+          notifyCompanyReadinessUpdated();
+        }
       }
     } catch (err) {
       console.error('Failed to toggle emergency pause:', err);
@@ -340,7 +397,11 @@ export function AiControlCenterSection({ companyId }: AiControlCenterSectionProp
       });
       if (res.ok) {
         const json = await res.json();
-        if (json.success) setConfig(json.data);
+        if (json.success) {
+          setConfig(json.data);
+          if (json.data?.readiness) setReadiness(json.data.readiness as CompanyAutomationReadiness);
+          notifyCompanyReadinessUpdated();
+        }
       }
     } catch (err) {
       console.error('Failed to update topic policy:', err);
@@ -373,6 +434,8 @@ export function AiControlCenterSection({ companyId }: AiControlCenterSectionProp
       const json = await res.json();
       if (res.ok && json.success) {
         setKnowledgeItems((prev) => [...prev, json.data]);
+        if (json.data?.readiness) setReadiness(json.data.readiness as CompanyAutomationReadiness);
+        notifyCompanyReadinessUpdated();
         setIsAddKnowledgeOpen(false);
         setNewTitle('');
         setNewContent('');
@@ -423,6 +486,8 @@ export function AiControlCenterSection({ companyId }: AiControlCenterSectionProp
       const json = await res.json();
       if (res.ok && json.success) {
         setKnowledgeItems((prev) => prev.map((k) => (k.id === editingKnowledgeItem.id ? json.data : k)));
+        if (json.data?.readiness) setReadiness(json.data.readiness as CompanyAutomationReadiness);
+        notifyCompanyReadinessUpdated();
         setEditingKnowledgeItem(null);
         setFeedbackMessage({ type: 'success', text: `Knowledge item "${json.data.title}" updated successfully.` });
       } else {
@@ -443,7 +508,10 @@ export function AiControlCenterSection({ companyId }: AiControlCenterSectionProp
         method: 'DELETE',
       });
       if (res.ok) {
+        const json = await res.json().catch(() => null);
         setKnowledgeItems((prev) => prev.filter((k) => k.id !== itemId));
+        if (json?.data?.readiness) setReadiness(json.data.readiness as CompanyAutomationReadiness);
+        notifyCompanyReadinessUpdated();
         setFeedbackMessage({ type: 'success', text: 'Knowledge item deleted successfully.' });
       } else {
         const json = await res.json();
@@ -466,6 +534,8 @@ export function AiControlCenterSection({ companyId }: AiControlCenterSectionProp
       const json = await res.json();
       if (res.ok && json.success) {
         setKnowledgeItems((prev) => prev.map((k) => (k.id === itemId ? json.data : k)));
+        if (json.data?.readiness) setReadiness(json.data.readiness as CompanyAutomationReadiness);
+        notifyCompanyReadinessUpdated();
         setFeedbackMessage({ type: 'success', text: `Knowledge item "${json.data.title}" verified.` });
       } else {
         setFeedbackMessage({ type: 'error', text: json.error || 'Failed to verify knowledge item.' });
@@ -504,6 +574,7 @@ export function AiControlCenterSection({ companyId }: AiControlCenterSectionProp
             const kJson = await knowRes.json();
             if (kJson.success) setKnowledgeItems(kJson.data);
           }
+          notifyCompanyReadinessUpdated();
         }
       }
     } catch (err) {
@@ -604,14 +675,20 @@ export function AiControlCenterSection({ companyId }: AiControlCenterSectionProp
               AI Approval & Access Mode
             </h3>
             <p className="text-xs text-slate-400 mt-0.5">
-              FillFlow currently replies directly using your verified Company Information dataset and fixed safe templates without AI Approval queuing.
+              {readiness?.aiApprovalEnabled
+                ? 'AI_APPROVAL_ENABLED is set to true for this environment.'
+                : 'FillFlow currently replies directly using your verified Company Information dataset and fixed safe templates without AI Approval queuing.'}
             </p>
           </div>
           <Badge
             variant="outline"
-            className="bg-amber-500/10 text-amber-300 border-amber-500/30 w-fit shrink-0"
+            className={
+              readiness?.aiApprovalEnabled
+                ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30 w-fit shrink-0'
+                : 'bg-amber-500/10 text-amber-300 border-amber-500/30 w-fit shrink-0'
+            }
           >
-            AI Approval — Coming Soon
+            {readiness?.aiApprovalEnabled ? 'AI Approval Enabled' : 'AI Approval — Coming Soon'}
           </Badge>
         </div>
 
@@ -626,7 +703,9 @@ export function AiControlCenterSection({ companyId }: AiControlCenterSectionProp
             </Badge>
           </div>
           <p className="text-xs text-slate-300 leading-relaxed">
-            Every reply is strictly grounded in your saved Company Details, Products & Services, Pricing, Policies, and Customer Communication entries. Unsupported questions return an honest fallback referencing your company contact info, and AI Approval draft review is temporarily paused while <strong className="text-amber-300">Coming Soon</strong>.
+            Every reply is strictly grounded in your saved Company Details, Products & Services, Pricing, Policies, and Customer Communication entries. Unsupported questions return an honest fallback referencing your company contact info{readiness?.aiApprovalEnabled ? '.' : ', and AI Approval draft review is paused while '}
+            {!readiness?.aiApprovalEnabled && <strong className="text-amber-300">Coming Soon</strong>}
+            {!readiness?.aiApprovalEnabled && '.'}
           </p>
         </div>
       </Card>
@@ -815,6 +894,43 @@ export function AiControlCenterSection({ companyId }: AiControlCenterSectionProp
       {/* TAB 2: COMPANY KNOWLEDGE CENTER */}
       {activeTab === 'knowledge' && (
         <div className="space-y-4">
+          {readiness && readiness.missingRequirements.length > 0 && (
+            <div className="p-3.5 rounded-xl border border-amber-500/30 bg-amber-950/15 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+              <div className="space-y-0.5">
+                <div className="font-semibold text-amber-300">
+                  {readiness.completedRequiredCount} of {readiness.applicableRequiredCount} required company sections completed
+                </div>
+                <p className="text-slate-300">
+                  Missing knowledge sections:{' '}
+                  {readiness.sections
+                    .filter((s) => s.status === 'missing' && s.key !== 'companyDetails' && s.key !== 'supportInformation')
+                    .map((s) => s.label)
+                    .join(', ') || readiness.missingRequirements.join(', ')}
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-1.5 shrink-0">
+                {readiness.sections
+                  .filter((s) => s.status === 'missing' && s.key !== 'companyDetails' && s.key !== 'supportInformation')
+                  .map((s) => (
+                    <Button
+                      key={s.key}
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        setFeedbackMessage(null);
+                        setNewCategory(s.recommendedCategory as CompanyKnowledgeCategory);
+                        setIsAddKnowledgeOpen(true);
+                      }}
+                      className="text-[11px] h-7 border-amber-500/30 text-amber-200 hover:bg-amber-500/10"
+                    >
+                      + Add {s.label}
+                    </Button>
+                  ))}
+              </div>
+            </div>
+          )}
+
           <div className="flex items-center justify-between">
             <p className="text-xs text-slate-400">
               Authoritative company knowledge repository. Only <strong>VERIFIED</strong> knowledge can be answered automatically.
@@ -1015,6 +1131,7 @@ export function AiControlCenterSection({ companyId }: AiControlCenterSectionProp
                   <option value="pricing">Pricing</option>
                   <option value="policies">Policies (Refunds, Returns, Terms)</option>
                   <option value="communication">Customer Communication & FAQs</option>
+                  <option value="faq">FAQs</option>
                   <option value="technologies">Technologies</option>
                   <option value="pricing_rules">Pricing Rules (Legacy)</option>
                   <option value="commercial_policies">Commercial Policies</option>
@@ -1111,6 +1228,7 @@ export function AiControlCenterSection({ companyId }: AiControlCenterSectionProp
                   <option value="pricing">Pricing</option>
                   <option value="policies">Policies (Refunds, Returns, Terms)</option>
                   <option value="communication">Customer Communication & FAQs</option>
+                  <option value="faq">FAQs</option>
                   <option value="faq">FAQs</option>
                   <option value="technologies">Technologies</option>
                   <option value="pricing_rules">Pricing Rules</option>

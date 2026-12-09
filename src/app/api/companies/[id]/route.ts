@@ -1,5 +1,10 @@
 import { NextRequest } from 'next/server';
 import { getCompanyById, updateCompany } from '@/lib/services/companyService';
+import {
+  evaluateCompanyAutomationReadiness,
+  setCompanyProfileMetadataOptions,
+  syncEmailAutomationReadinessState,
+} from '@/lib/services/companyProfileCompletionService';
 import { requireCompanyAuth } from '@/lib/auth/session';
 import { successResponse, errorResponse, handleApiError } from '@/lib/api-response';
 import { isNonEmptyString } from '@/lib/validators';
@@ -19,12 +24,23 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
     // Server-side multi-tenant authorization
     await requireCompanyAuth(id, request);
 
-    const company = await getCompanyById(id);
+    const [company, readiness] = await Promise.all([
+      getCompanyById(id),
+      evaluateCompanyAutomationReadiness(id),
+    ]);
     if (!company) {
       return errorResponse(`Company with id "${id}" not found.`, 404);
     }
 
-    return successResponse(company, 200);
+    return successResponse(
+      {
+        ...company,
+        supportEmail: readiness.supportEmail,
+        notApplicableSections: readiness.notApplicableSections,
+        readiness,
+      },
+      200
+    );
   } catch (error) {
     return handleApiError(error);
   }
@@ -63,6 +79,8 @@ export async function PATCH(request: NextRequest, { params }: RouteParams) {
       onboardingCompleted,
       onboardingStep,
       onboardingCompletedAt,
+      supportEmail,
+      notApplicableSections,
     } = body;
 
     if (name !== undefined && !isNonEmptyString(name)) {
@@ -85,14 +103,8 @@ export async function PATCH(request: NextRequest, { params }: RouteParams) {
       return errorResponse('Invalid onboardingCompleted value (must be boolean).', 400);
     }
 
-    // If marked completed without explicit timestamp, default to now
-    let resolvedCompletedAt = onboardingCompletedAt;
-    if (onboardingCompleted === true && resolvedCompletedAt === undefined) {
-      resolvedCompletedAt = new Date();
-    }
-
-    // Only permitted company fields are passed; platform controls & quotas are never accepted
-    const updated = await updateCompany(id, {
+    // Persist non-completion company fields first (never overwriting omitted values)
+    await updateCompany(id, {
       name,
       logo,
       industry,
@@ -110,11 +122,53 @@ export async function PATCH(request: NextRequest, { params }: RouteParams) {
       responseDelay,
       signature,
       signatureEnabled,
-      onboardingCompleted,
+      ...(onboardingCompleted === false ? { onboardingCompleted: false } : {}),
       onboardingStep,
-      onboardingCompletedAt: resolvedCompletedAt,
+      ...(onboardingCompleted === false ? { onboardingCompletedAt: null } : {}),
     });
-    return successResponse(updated, 200);
+
+    if (supportEmail !== undefined || notApplicableSections !== undefined) {
+      try {
+        await setCompanyProfileMetadataOptions(id, {
+          ...(supportEmail !== undefined && { supportEmail }),
+          ...(Array.isArray(notApplicableSections) && { notApplicableSections }),
+        });
+      } catch (metaErr) {
+        return errorResponse((metaErr as Error).message, 400);
+      }
+    }
+
+    // Recompute readiness from PostgreSQL and enforce mandatory completion before finishing onboarding
+    let readiness = await syncEmailAutomationReadinessState(id);
+    if (onboardingCompleted === true) {
+      if (!readiness.companyInfoComplete) {
+        return errorResponse(
+          `Cannot complete onboarding while required company information is missing: ${readiness.missingRequirements.join(', ')}.`,
+          400
+        );
+      }
+
+      let resolvedCompletedAt = onboardingCompletedAt;
+      if (resolvedCompletedAt === undefined) {
+        resolvedCompletedAt = new Date();
+      }
+      await updateCompany(id, {
+        onboardingCompleted: true,
+        onboardingCompletedAt: resolvedCompletedAt,
+      });
+      readiness = await syncEmailAutomationReadinessState(id);
+    }
+
+    const updated = await getCompanyById(id);
+    return successResponse(
+      {
+        ...updated,
+        supportEmail: readiness.supportEmail,
+        notApplicableSections: readiness.notApplicableSections,
+        readiness,
+      },
+      200
+    );
   } catch (error) {
     return handleApiError(error);
   }

@@ -31,6 +31,17 @@ export interface AutomationConnectionStatus {
   provider?: string | null;
   domain?: string | null;
   displayName?: string | null;
+  readiness?: {
+    companyInfoComplete: boolean;
+    completedRequiredCount: number;
+    applicableRequiredCount: number;
+    effectiveAutomationActive: boolean;
+    automationEnabledByCompany: boolean;
+    gmailConnected: boolean;
+    outboundPaused: boolean;
+    connectionCutoffWarning?: string | null;
+    dynamicHeadline: string;
+  };
 }
 
 interface AutomationAccessOverviewProps {
@@ -83,6 +94,15 @@ export function AutomationAccessOverview({ companyId }: AutomationAccessOverview
 
   React.useEffect(() => {
     fetchOverview();
+  }, [fetchOverview]);
+
+  React.useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onUpdated = () => {
+      fetchOverview();
+    };
+    window.addEventListener('fillflow:company-readiness-updated', onUpdated);
+    return () => window.removeEventListener('fillflow:company-readiness-updated', onUpdated);
   }, [fetchOverview]);
 
   const moduleConfigs = [
@@ -212,6 +232,29 @@ export function AutomationAccessOverview({ companyId }: AutomationAccessOverview
                   {cfg.type === 'email' && connection?.displayName && (
                     <div className="text-[11px] text-purple-300 font-mono pt-1 truncate">
                       Sender: {connection.displayName}
+                    </div>
+                  )}
+                  {cfg.type === 'email' && connection?.readiness && (
+                    <div
+                      className={`text-[11px] pt-1 font-medium ${
+                        connection.readiness.effectiveAutomationActive
+                          ? 'text-emerald-300'
+                          : !connection.readiness.companyInfoComplete
+                            ? 'text-amber-300'
+                            : 'text-indigo-300'
+                      }`}
+                    >
+                      {connection.readiness.effectiveAutomationActive
+                        ? 'Automation ON'
+                        : connection.readiness.connectionCutoffWarning
+                          ? 'OFF — Missing connectedAt Cutoff (Fail Closed)'
+                          : !connection.readiness.companyInfoComplete
+                            ? `${connection.readiness.completedRequiredCount}/${connection.readiness.applicableRequiredCount} sections — complete info to activate`
+                            : connection.readiness.outboundPaused
+                              ? 'OFF — Outbound Paused'
+                              : connection.readiness.gmailConnected
+                                ? 'OFF — Ready to Enable'
+                                : 'OFF — Connect Gmail'}
                     </div>
                   )}
                 </div>

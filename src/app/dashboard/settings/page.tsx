@@ -23,7 +23,12 @@ import {
   Globe,
   Phone,
   MapPin,
+  Mail,
 } from 'lucide-react';
+import {
+  CompanyReadinessBanner,
+  notifyCompanyReadinessUpdated,
+} from '@/components/dashboard/CompanyReadinessBanner';
 
 interface DaySchedule {
   open: boolean;
@@ -60,6 +65,7 @@ interface CompanyData {
   teamSize: string | null;
   website?: string | null;
   phone?: string | null;
+  supportEmail?: string | null;
   address?: string | null;
   city?: string | null;
   state?: string | null;
@@ -72,6 +78,7 @@ interface CompanyData {
   communicationSettings?: {
     tone: string;
     responseDelay: string;
+    customGuidelines?: string | null;
     signature: string | null;
     signatureEnabled: boolean;
   } | null;
@@ -95,6 +102,8 @@ export default function CompanySettingsPage() {
   const [teamSize, setTeamSize] = React.useState('1-10');
   const [website, setWebsite] = React.useState('');
   const [phone, setPhone] = React.useState('');
+  const [supportEmail, setSupportEmail] = React.useState('');
+  const [companyDescription, setCompanyDescription] = React.useState('');
   const [address, setAddress] = React.useState('');
   const [city, setCity] = React.useState('');
   const [stateRegion, setStateRegion] = React.useState('');
@@ -144,6 +153,7 @@ export default function CompanySettingsPage() {
               if (c.teamSize) setTeamSize(c.teamSize);
               if (c.website) setWebsite(c.website);
               if (c.phone) setPhone(c.phone);
+              if (c.supportEmail) setSupportEmail(c.supportEmail);
               if (c.address) setAddress(c.address);
               if (c.city) setCity(c.city);
               if (c.state) setStateRegion(c.state);
@@ -165,6 +175,7 @@ export default function CompanySettingsPage() {
               if (c.communicationSettings) {
                 if (c.communicationSettings.tone) setTone(c.communicationSettings.tone);
                 if (c.communicationSettings.responseDelay) setResponseDelay(c.communicationSettings.responseDelay);
+                if (c.communicationSettings.customGuidelines) setCompanyDescription(c.communicationSettings.customGuidelines);
                 if (c.communicationSettings.signature) setSignature(c.communicationSettings.signature);
                 setSignatureEnabled(Boolean(c.communicationSettings.signatureEnabled));
               }
@@ -225,6 +236,7 @@ export default function CompanySettingsPage() {
           teamSize,
           website: website.trim() || null,
           phone: phone.trim() || null,
+          supportEmail: supportEmail.trim() || null,
           address: address.trim() || null,
           city: city.trim() || null,
           state: stateRegion.trim() || null,
@@ -237,6 +249,7 @@ export default function CompanySettingsPage() {
           communicationSettings: {
             tone,
             responseDelay,
+            customGuidelines: companyDescription.trim() || null,
             signature: signature.trim() || null,
             signatureEnabled,
           },
@@ -247,6 +260,7 @@ export default function CompanySettingsPage() {
         throw new Error(json.error || 'Failed to update company settings.');
       }
       setCompany(json.data);
+      notifyCompanyReadinessUpdated();
       setSuccessMsg('Company profile and communication settings saved successfully.');
     } catch (err: unknown) {
       if (err instanceof Error) setError(err.message);
@@ -307,6 +321,10 @@ export default function CompanySettingsPage() {
             <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
             <span>{successMsg}</span>
           </div>
+        )}
+
+        {company?.id && (
+          <CompanyReadinessBanner companyId={company.id} variant="settings" />
         )}
 
         <form onSubmit={handleSaveAll} className="space-y-6">
@@ -395,6 +413,34 @@ export default function CompanySettingsPage() {
                   onChange={(e) => setPhone(e.target.value)}
                   className="bg-slate-950/70 border-slate-800 text-white text-xs"
                   placeholder="+91 98765 43210"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1">
+                  <span className="flex items-center gap-1">
+                    <Mail className="h-3 w-3 text-slate-400" /> Customer Support Email
+                  </span>
+                </label>
+                <Input
+                  type="email"
+                  value={supportEmail}
+                  onChange={(e) => setSupportEmail(e.target.value)}
+                  className="bg-slate-950/70 border-slate-800 text-white text-xs"
+                  placeholder="support@yourcompany.com"
+                />
+              </div>
+
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-medium text-slate-300 mb-1">
+                  Company Description &amp; Main Business Activities
+                </label>
+                <textarea
+                  rows={3}
+                  value={companyDescription}
+                  onChange={(e) => setCompanyDescription(e.target.value)}
+                  className="w-full rounded-md border border-slate-800 bg-slate-950/70 p-2.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                  placeholder="Describe your company, core products/services, who you serve, and main business activities..."
                 />
               </div>
 

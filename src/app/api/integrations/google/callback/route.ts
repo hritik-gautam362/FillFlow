@@ -295,6 +295,9 @@ export async function GET(request: NextRequest) {
       (existingMeta.historyId as string) ||
       currentMailboxHistoryId;
 
+    const preservedAutomationEnabled =
+      existingConn?.automationEnabled === true && existingMeta.automationEnabledByCompany !== false;
+
     await updateAutomationConnection(companyId, AutomationType.email, {
       status: connectionStatus,
       provider: 'google',
@@ -302,6 +305,7 @@ export async function GET(request: NextRequest) {
       displayName: googleEmail,
       metadata: {
         ...existingMeta,
+        automationEnabledByCompany: preservedAutomationEnabled,
         googleEmail,
         googleUserId,
         encryptedAccessToken,
@@ -321,8 +325,8 @@ export async function GET(request: NextRequest) {
       },
     });
 
-    // Confirm persistence in database before redirecting
-    const confirmedConn = await prisma.automationConnection.findUnique({
+    // Confirm persistence in database and explicitly preserve automationEnabled default false
+    let confirmedConn = await prisma.automationConnection.findUnique({
       where: {
         companyId_automationType: {
           companyId,
@@ -330,6 +334,12 @@ export async function GET(request: NextRequest) {
         },
       },
     });
+    if (confirmedConn && confirmedConn.automationEnabled !== preservedAutomationEnabled) {
+      confirmedConn = await prisma.automationConnection.update({
+        where: { id: confirmedConn.id },
+        data: { automationEnabled: preservedAutomationEnabled },
+      });
+    }
     if (!confirmedConn || confirmedConn.status !== connectionStatus) {
       console.warn(
         `[Google OAuth Callback] Verification warning: Connection status in DB is ${confirmedConn?.status}, expected ${connectionStatus}`

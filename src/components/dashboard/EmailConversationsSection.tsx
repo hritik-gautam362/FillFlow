@@ -25,12 +25,16 @@ export interface EmailConversationMessageItem {
   id: string;
   sender: 'client' | 'agent' | 'system';
   senderLabel: string;
+  senderEmail?: string;
+  recipient: string;
   text: string;
   subject?: string;
   timestamp: string;
   gmailMessageId?: string;
   outboundMessageId?: string;
   status?: string;
+  isHeldOrDraft?: boolean;
+  humanEscalationRequested?: boolean;
 }
 
 export interface EmailConversationThread {
@@ -39,6 +43,7 @@ export interface EmailConversationThread {
   leadId: string;
   customerName: string;
   customerEmail: string;
+  recipient: string;
   subject: string;
   incomingCount: number;
   outgoingCount: number;
@@ -47,6 +52,7 @@ export interface EmailConversationThread {
   receivedAt: string;
   lastActivityAt: string;
   status: 'replied' | 'outbound_paused' | 'send_failed' | 'no_reply_needed' | 'received';
+  humanEscalationRequested?: boolean;
   messages: EmailConversationMessageItem[];
 }
 
@@ -115,7 +121,7 @@ export function EmailConversationsSection({ companyId }: EmailConversationsSecti
       case 'no_reply_needed':
         return (
           <Badge variant="outline" className="border-slate-600 bg-slate-900 text-slate-300 text-[10px]">
-            Closed / No Reply
+            No reply needed
           </Badge>
         );
       default:
@@ -179,9 +185,9 @@ export function EmailConversationsSection({ companyId }: EmailConversationsSecti
           <table className="w-full text-left text-xs">
             <thead>
               <tr className="border-b border-white/[0.08] bg-white/[0.02] text-slate-400 font-medium">
-                <th className="py-3 px-4">Customer</th>
+                <th className="py-3 px-4">Sender &amp; Recipient</th>
                 <th className="py-3 px-4">Email Subject &amp; Messages</th>
-                <th className="py-3 px-4">Received</th>
+                <th className="py-3 px-4">Time</th>
                 <th className="py-3 px-4">Status</th>
                 <th className="py-3 px-4 text-right">Thread</th>
               </tr>
@@ -208,9 +214,19 @@ export function EmailConversationsSection({ companyId }: EmailConversationsSecti
                     onClick={() => setSelectedThread(thread)}
                     className="hover:bg-white/[0.03] transition-colors cursor-pointer"
                   >
-                    <td className="py-3 px-4 max-w-[200px]">
+                    <td className="py-3 px-4 max-w-[230px] space-y-0.5">
                       <div className="font-semibold text-white truncate">{thread.customerName}</div>
                       <div className="text-[11px] text-slate-400 font-mono truncate">{thread.customerEmail}</div>
+                      {thread.recipient && (
+                        <div className="text-[10px] text-slate-500 font-mono truncate">
+                          To: {thread.recipient}
+                        </div>
+                      )}
+                      {thread.humanEscalationRequested && (
+                        <Badge variant="outline" className="text-[9px] border-amber-500/30 bg-amber-950/20 text-amber-300">
+                          Human requested
+                        </Badge>
+                      )}
                     </td>
 
                     <td className="py-3 px-4 max-w-[360px] space-y-1">
@@ -271,8 +287,18 @@ export function EmailConversationsSection({ companyId }: EmailConversationsSecti
                 </div>
                 <div className="text-xs text-slate-400 flex flex-wrap items-center gap-x-4 gap-y-1">
                   <span>
-                    <strong>Customer:</strong> {selectedThread.customerName} &lt;{selectedThread.customerEmail}&gt;
+                    <strong>Sender:</strong> {selectedThread.customerName} &lt;{selectedThread.customerEmail}&gt;
                   </span>
+                  {selectedThread.recipient && (
+                    <span>
+                      <strong>Recipient:</strong> {selectedThread.recipient}
+                    </span>
+                  )}
+                  {selectedThread.humanEscalationRequested && (
+                    <Badge variant="outline" className="text-[10px] border-amber-500/30 bg-amber-950/20 text-amber-300">
+                      Human Support Requested
+                    </Badge>
+                  )}
                   {selectedThread.gmailThreadId && (
                     <span className="font-mono text-[10px] text-slate-500">
                       Thread ID: {selectedThread.gmailThreadId}
@@ -292,22 +318,40 @@ export function EmailConversationsSection({ companyId }: EmailConversationsSecti
             <div className="p-5 overflow-y-auto space-y-4 flex-1 bg-[#070b15]">
               {selectedThread.messages.map((m) => {
                 const isAgent = m.sender === 'agent';
+                const isHeld = Boolean(m.isHeldOrDraft);
                 return (
                   <div
                     key={m.id}
                     className={`flex flex-col ${isAgent ? 'items-start' : 'items-end'}`}
                   >
-                    <div className="flex items-center gap-2 mb-1 px-1 text-[10px]">
-                      <span className={`font-semibold flex items-center gap-1 ${isAgent ? 'text-emerald-400' : 'text-indigo-300'}`}>
+                    <div className="flex flex-wrap items-center gap-2 mb-1 px-1 text-[10px]">
+                      <span
+                        className={`font-semibold flex items-center gap-1 ${
+                          isAgent
+                            ? isHeld
+                              ? 'text-amber-300'
+                              : 'text-emerald-400'
+                            : 'text-indigo-300'
+                        }`}
+                      >
                         {isAgent ? <Bot className="h-3 w-3" /> : <User className="h-3 w-3" />}
-                        {isAgent ? 'FillFlow Reply' : selectedThread.customerName || selectedThread.customerEmail}
+                        {isAgent
+                          ? isHeld
+                            ? 'Draft / Held (Not Sent)'
+                            : 'FillFlow Reply'
+                          : selectedThread.customerName || selectedThread.customerEmail}
                       </span>
+                      {m.recipient && (
+                        <span className="text-slate-400 font-mono">→ {m.recipient}</span>
+                      )}
                       <span className="text-slate-500 font-mono">{formatDateTime(m.timestamp)}</span>
                     </div>
                     <div
                       className={`max-w-[88%] p-3.5 rounded-2xl text-xs whitespace-pre-wrap leading-relaxed ${
                         isAgent
-                          ? 'bg-slate-900 border border-emerald-500/20 text-slate-100 rounded-tl-sm'
+                          ? isHeld
+                            ? 'bg-amber-950/30 border border-amber-500/30 text-amber-100 rounded-tl-sm'
+                            : 'bg-slate-900 border border-emerald-500/20 text-slate-100 rounded-tl-sm'
                           : 'bg-indigo-600/90 text-white rounded-tr-sm'
                       }`}
                     >

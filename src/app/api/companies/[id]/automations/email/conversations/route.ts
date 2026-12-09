@@ -4,6 +4,8 @@ import { requireCompanyAuth } from '@/lib/auth/session';
 import { successResponse, errorResponse, handleApiError } from '@/lib/api-response';
 import { isNonEmptyString } from '@/lib/validators';
 
+import { AutomationType } from '@prisma/client';
+
 export const dynamic = 'force-dynamic';
 
 type RouteContext = {
@@ -14,12 +16,16 @@ export interface EmailConversationMessageItem {
   id: string;
   sender: 'client' | 'agent' | 'system';
   senderLabel: string;
+  senderEmail?: string;
+  recipient: string;
   text: string;
   subject?: string;
   timestamp: string;
   gmailMessageId?: string;
   outboundMessageId?: string;
   status?: string;
+  isHeldOrDraft?: boolean;
+  humanEscalationRequested?: boolean;
 }
 
 export interface EmailConversationThread {
@@ -28,6 +34,7 @@ export interface EmailConversationThread {
   leadId: string;
   customerName: string;
   customerEmail: string;
+  recipient: string;
   subject: string;
   incomingCount: number;
   outgoingCount: number;
@@ -36,8 +43,22 @@ export interface EmailConversationThread {
   receivedAt: string;
   lastActivityAt: string;
   status: 'replied' | 'outbound_paused' | 'send_failed' | 'no_reply_needed' | 'received';
+  humanEscalationRequested?: boolean;
   messages: EmailConversationMessageItem[];
 }
+
+const HELD_OR_UNSENT_STATUSES = new Set([
+  'held',
+  'draft',
+  'pending',
+  'pending_approval',
+  'needs_approval',
+  'outbound_paused',
+  'send_failed',
+  'error',
+  'failed',
+  'automation_disabled',
+]);
 
 function normalizeEmailSubject(subj?: string | null): string {
   if (!subj) return '';
@@ -58,6 +79,22 @@ export async function GET(request: NextRequest, context: RouteContext) {
     await requireCompanyAuth(companyId, request);
 
     const search = (new URL(request.url).searchParams.get('search') || '').trim().toLowerCase();
+
+    const emailConn = await prisma.automationConnection.findUnique({
+      where: {
+        companyId_automationType: {
+          companyId,
+          automationType: AutomationType.email,
+        },
+      },
+      select: { displayName: true, metadata: true },
+    });
+    const emailConnMeta = (emailConn?.metadata as Record<string, unknown>) || {};
+    const companyMailboxEmail =
+      (typeof emailConnMeta.googleEmail === 'string' && emailConnMeta.googleEmail.trim()) ||
+      (typeof emailConnMeta.inboundEmail === 'string' && emailConnMeta.inboundEmail.trim()) ||
+      (typeof emailConn?.displayName === 'string' && emailConn.displayName.trim()) ||
+      '';
 
     const rawMessages = await prisma.chatMessage.findMany({
       where: {
@@ -88,12 +125,14 @@ export async function GET(request: NextRequest, context: RouteContext) {
         leadId: string;
         customerName: string;
         customerEmail: string;
+        recipient: string;
         subject: string;
         seenMessageKeys: Set<string>;
         messages: EmailConversationMessageItem[];
         lastRawStatus?: string;
         firstReceivedAt?: string;
         lastActivityAt: string;
+        humanEscalationRequested?: boolean;
       }
     >();
 
@@ -138,16 +177,22 @@ export async function GET(request: NextRequest, context: RouteContext) {
           typeof snap.senderEmail === 'string' && snap.senderEmail.trim()
             ? snap.senderEmail.trim()
             : '';
+        const snapRecipient =
+          typeof snap.recipient === 'string' && snap.recipient.trim()
+            ? snap.recipient.trim()
+            : companyMailboxEmail;
         thread = {
           threadKey,
           gmailThreadId,
           leadId: msg.leadId,
           customerName: snapName || msg.lead.clientName || 'Customer',
           customerEmail: snapEmail || msg.lead.email || '',
+          recipient: snapRecipient || '',
           subject: normSubject || msgSubject || 'Customer Email',
           seenMessageKeys: new Set<string>(),
           messages: [],
           lastActivityAt: msg.createdAt.toISOString(),
+          humanEscalationRequested: Boolean(snap.humanEscalationRequested),
         };
         threadMap.set(threadKey, thread);
       }
@@ -172,6 +217,17 @@ export async function GET(request: NextRequest, context: RouteContext) {
         if (sEmail && !thread.customerEmail) {
           thread.customerEmail = sEmail;
         }
+        const sRecipient =
+          typeof snap.recipient === 'string' && snap.recipient.trim()
+            ? snap.recipient.trim()
+            : companyMailboxEmail;
+        if (sRecipient && !thread.recipient) {
+          thread.recipient = sRecipient;
+        }
+      }
+
+      if (snap.humanEscalationRequested === true) {
+        thread.humanEscalationRequested = true;
       }
 
       if (normSubject && (thread.subject === 'Customer Email' || !thread.subject)) {
@@ -198,16 +254,35 @@ export async function GET(request: NextRequest, context: RouteContext) {
         thread.lastActivityAt = receivedTs;
       }
 
+      const isHeldOrDraft =
+        msg.sender === 'agent' &&
+        (snap.replySent === false ||
+          Boolean(snap.isHoldingResponse) ||
+          (itemStatus ? HELD_OR_UNSENT_STATUSES.has(itemStatus.toLowerCase()) : false));
+
+      const msgRecipient =
+        (typeof snap.recipient === 'string' && snap.recipient.trim()) ||
+        (msg.sender === 'agent' ? thread.customerEmail : thread.recipient || companyMailboxEmail) ||
+        '';
+
       thread.messages.push({
         id: msg.id,
         sender: msg.sender,
-        senderLabel: msg.sender === 'agent' ? 'FillFlow Auto Reply' : thread.customerName || thread.customerEmail,
+        senderLabel: msg.sender === 'agent'
+          ? isHeldOrDraft
+            ? 'FillFlow Draft (Not Sent)'
+            : 'FillFlow Auto Reply'
+          : thread.customerName || thread.customerEmail,
+        senderEmail: msg.sender === 'agent' ? companyMailboxEmail : thread.customerEmail,
+        recipient: msgRecipient,
         text: msg.text,
         subject: msgSubject || undefined,
         timestamp: receivedTs,
         gmailMessageId,
         outboundMessageId,
         status: itemStatus,
+        isHeldOrDraft,
+        humanEscalationRequested: Boolean(snap.humanEscalationRequested),
       });
     }
 
@@ -215,20 +290,29 @@ export async function GET(request: NextRequest, context: RouteContext) {
       t.messages.sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
 
       const incomingMsgs = t.messages.filter((m) => m.sender === 'client');
-      const outgoingMsgs = t.messages.filter((m) => m.sender === 'agent');
+      const sentOutgoingMsgs = t.messages.filter((m) => m.sender === 'agent' && !m.isHeldOrDraft);
       const lastIncoming = incomingMsgs[incomingMsgs.length - 1];
-      const lastOutgoing = outgoingMsgs[outgoingMsgs.length - 1];
+      const lastSentOutgoing = sentOutgoingMsgs[sentOutgoingMsgs.length - 1];
 
       let status: EmailConversationThread['status'] = 'received';
-      if (outgoingMsgs.length > 0 && lastOutgoing && new Date(lastOutgoing.timestamp).getTime() >= new Date(lastIncoming?.timestamp || 0).getTime()) {
+      if (
+        sentOutgoingMsgs.length > 0 &&
+        lastSentOutgoing &&
+        new Date(lastSentOutgoing.timestamp).getTime() >= new Date(lastIncoming?.timestamp || 0).getTime()
+      ) {
         status = 'replied';
       } else if (t.lastRawStatus === 'outbound_paused') {
         status = 'outbound_paused';
-      } else if (t.lastRawStatus === 'error' || t.lastRawStatus === 'failed') {
+      } else if (t.lastRawStatus === 'error' || t.lastRawStatus === 'failed' || t.lastRawStatus === 'send_failed') {
         status = 'send_failed';
-      } else if (t.lastRawStatus === 'processed_no_reply') {
+      } else if (
+        t.lastRawStatus === 'processed_no_reply' ||
+        t.lastRawStatus === 'no_reply_needed' ||
+        t.lastRawStatus === 'automation_disabled' ||
+        t.lastRawStatus === 'no_reply_pre_activation'
+      ) {
         status = 'no_reply_needed';
-      } else if (outgoingMsgs.length > 0) {
+      } else if (sentOutgoingMsgs.length > 0) {
         status = 'replied';
       }
 
@@ -238,14 +322,16 @@ export async function GET(request: NextRequest, context: RouteContext) {
         leadId: t.leadId,
         customerName: t.customerName,
         customerEmail: t.customerEmail,
+        recipient: t.recipient || companyMailboxEmail,
         subject: t.subject,
         incomingCount: incomingMsgs.length,
-        outgoingCount: outgoingMsgs.length,
+        outgoingCount: sentOutgoingMsgs.length,
         lastIncomingSnippet: lastIncoming?.text?.slice(0, 140) || t.messages[0]?.text?.slice(0, 140) || '',
-        lastReplySnippet: lastOutgoing?.text?.slice(0, 140) || null,
+        lastReplySnippet: lastSentOutgoing?.text?.slice(0, 140) || null,
         receivedAt: t.firstReceivedAt || t.messages[0]?.timestamp || t.lastActivityAt,
         lastActivityAt: t.lastActivityAt,
         status,
+        humanEscalationRequested: t.humanEscalationRequested,
         messages: t.messages,
       };
     });
@@ -255,6 +341,7 @@ export async function GET(request: NextRequest, context: RouteContext) {
         (t) =>
           t.customerName.toLowerCase().includes(search) ||
           t.customerEmail.toLowerCase().includes(search) ||
+          t.recipient.toLowerCase().includes(search) ||
           t.subject.toLowerCase().includes(search) ||
           t.lastIncomingSnippet.toLowerCase().includes(search) ||
           (t.lastReplySnippet || '').toLowerCase().includes(search)

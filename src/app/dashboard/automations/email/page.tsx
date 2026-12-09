@@ -33,6 +33,7 @@ import {
 import { formatDate } from '@/lib/formatters';
 import { SkippedMessagesSection } from '@/components/dashboard/SkippedMessagesSection';
 import { EmailConversationsSection } from '@/components/dashboard/EmailConversationsSection';
+import { CompanyReadinessBanner } from '@/components/dashboard/CompanyReadinessBanner';
 import type { CompanyAutomationReadiness } from '@/lib/services/companyProfileCompletionService';
 
 interface EmailQuotaData {
@@ -83,7 +84,6 @@ export default function EmailAutomationPage() {
   const [watchStatus, setWatchStatus] = React.useState<string | null>(null);
   const [watchExpiration, setWatchExpiration] = React.useState<string | null>(null);
   const [readiness, setReadiness] = React.useState<CompanyAutomationReadiness | null>(null);
-  const [togglingActivation, setTogglingActivation] = React.useState(false);
 
   const originUrl = typeof window !== 'undefined' ? window.location.origin : 'https://your-domain.com';
   const inboundWebhookUrl = `${originUrl}/api/webhooks/mailgun/inbound`;
@@ -327,36 +327,6 @@ export default function EmailAutomationPage() {
       if (err instanceof Error) setError(err.message);
     } finally {
       setConnecting(false);
-    }
-  };
-
-  const handleToggleWorkspaceActivation = async (enabled: boolean) => {
-    if (!companyId) return;
-    try {
-      setTogglingActivation(true);
-      setError(null);
-      setSuccessMsg(null);
-      const res = await fetch(`/api/companies/${companyId}/automations/email/activation`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled }),
-      });
-      const json = await res.json();
-      if (!res.ok || !json.success) {
-        throw new Error(json.error || 'Failed to update email automation activation status.');
-      }
-      if (json.data) {
-        setReadiness(json.data as CompanyAutomationReadiness);
-      }
-      setSuccessMsg(
-        enabled
-          ? 'Email automation is now ENABLED and actively monitoring your connected mailbox.'
-          : 'Email automation has been turned OFF for your workspace.'
-      );
-    } catch (err) {
-      if (err instanceof Error) setError(err.message);
-    } finally {
-      setTogglingActivation(false);
     }
   };
 
@@ -679,128 +649,20 @@ export default function EmailAutomationPage() {
         {/* State 2: Active Access */}
         {isAccessActive && (
           <div className="space-y-6">
-            {/* Company Dataset Readiness & Activation Gate */}
-            {readiness && (
-              <Card
-                className={`p-5 rounded-2xl border backdrop-blur-xl space-y-3 ${
-                  readiness.effectiveAutomationActive
-                    ? 'border-emerald-500/30 bg-emerald-950/15'
-                    : !readiness.companyInfoComplete
-                      ? 'border-amber-500/30 bg-amber-950/15'
-                      : 'border-white/[0.08] bg-[#0c1222]/85'
-                }`}
-              >
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div className="space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <ShieldCheck
-                        className={`h-4 w-4 ${
-                          readiness.effectiveAutomationActive
-                            ? 'text-emerald-400'
-                            : !readiness.companyInfoComplete
-                              ? 'text-amber-400'
-                              : 'text-indigo-400'
-                        }`}
-                      />
-                      <h2 className="text-sm font-semibold text-white">
-                        Company Dataset & Automation Control
-                      </h2>
-                      <Badge
-                        variant="outline"
-                        className={`text-[10px] ${
-                          readiness.effectiveAutomationActive
-                            ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
-                            : !readiness.companyInfoComplete
-                              ? 'border-amber-500/30 bg-amber-500/10 text-amber-300'
-                              : 'border-slate-700 bg-slate-800/80 text-slate-300'
-                        }`}
-                      >
-                        {readiness.effectiveAutomationActive
-                          ? 'Automation ON'
-                          : !readiness.companyInfoComplete
-                            ? 'OFF — Company Info Required'
-                            : !readiness.gmailConnected
-                              ? 'OFF — Gmail Not Connected'
-                              : readiness.outboundPaused
-                                ? 'OFF — Outbound Paused'
-                                : 'OFF — Ready to Enable'}
-                      </Badge>
-                    </div>
-                    <p className="text-xs text-slate-300">{readiness.statusReason}</p>
-                  </div>
+            {/* Unified Dynamic Company Dataset Readiness & Activation Gate */}
+            {companyId && (
+              <CompanyReadinessBanner
+                companyId={companyId}
+                variant="email"
+                onReadinessLoaded={setReadiness}
+              />
+            )}
 
-                  <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    {!readiness.companyInfoComplete && (
-                      <Link href="/onboarding">
-                        <Button
-                          type="button"
-                          size="sm"
-                          className="text-xs bg-amber-600 hover:bg-amber-500 text-white"
-                        >
-                          Complete Company Information
-                        </Button>
-                      </Link>
-                    )}
-
-                    {readiness.companyInfoComplete && readiness.gmailConnected && (
-                      <Button
-                        type="button"
-                        size="sm"
-                        disabled={togglingActivation}
-                        onClick={() => handleToggleWorkspaceActivation(!readiness.automationEnabledByCompany)}
-                        variant={readiness.automationEnabledByCompany ? 'outline' : 'glow'}
-                        className={`text-xs ${
-                          readiness.automationEnabledByCompany
-                            ? 'border-rose-500/30 text-rose-300 hover:bg-rose-500/10'
-                            : ''
-                        }`}
-                      >
-                        {togglingActivation
-                          ? 'Updating...'
-                          : readiness.automationEnabledByCompany
-                            ? 'Disable Email Automation'
-                            : 'Enable Email Automation'}
-                      </Button>
-                    )}
-                  </div>
-                </div>
-
-                {readiness.missingRequirements.length > 0 && (
-                  <div className="pt-2 border-t border-white/[0.06] text-xs text-amber-200/90 space-y-1">
-                    <div className="font-medium text-amber-300">
-                      Complete the following company information before enabling automation:
-                    </div>
-                    <ul className="list-disc list-inside text-[11px] text-slate-300 space-y-0.5">
-                      {readiness.missingRequirements.map((req) => (
-                        <li key={req}>{req}</li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-
-                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 pt-1 text-[11px]">
-                  <div className="px-2.5 py-1.5 rounded-lg bg-slate-950/60 border border-white/[0.06] flex items-center justify-between">
-                    <span className="text-slate-400">Company</span>
-                    <span className="font-semibold text-white">{readiness.categoryCounts.companyDetails}</span>
-                  </div>
-                  <div className="px-2.5 py-1.5 rounded-lg bg-slate-950/60 border border-white/[0.06] flex items-center justify-between">
-                    <span className="text-slate-400">Products</span>
-                    <span className="font-semibold text-white">{readiness.categoryCounts.productsAndServices}</span>
-                  </div>
-                  <div className="px-2.5 py-1.5 rounded-lg bg-slate-950/60 border border-white/[0.06] flex items-center justify-between">
-                    <span className="text-slate-400">Pricing</span>
-                    <span className="font-semibold text-white">{readiness.categoryCounts.pricing}</span>
-                  </div>
-                  <div className="px-2.5 py-1.5 rounded-lg bg-slate-950/60 border border-white/[0.06] flex items-center justify-between">
-                    <span className="text-slate-400">Policies</span>
-                    <span className="font-semibold text-white">{readiness.categoryCounts.policies}</span>
-                  </div>
-                  <div className="px-2.5 py-1.5 rounded-lg bg-slate-950/60 border border-white/[0.06] flex items-center justify-between">
-                    <span className="text-slate-400">Comms/FAQ</span>
-                    <span className="font-semibold text-white">{readiness.categoryCounts.customerCommunication}</span>
-                  </div>
-                </div>
-              </Card>
+            {readiness && !readiness.effectiveAutomationActive && isGoogleConnected && (
+              <div className="p-3 rounded-xl border border-amber-500/20 bg-amber-950/10 text-xs text-amber-200 flex items-center gap-2">
+                <AlertCircle className="h-4 w-4 text-amber-400 shrink-0" />
+                <span>{readiness.statusReason}</span>
+              </div>
             )}
 
             {/* Provider Selector Tabs */}

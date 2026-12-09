@@ -1,19 +1,19 @@
 import { prisma } from '@/lib/prisma';
 import { AutomationType, ConnectionStatus, Prisma } from '@prisma/client';
 import {
-  getCompanyGmailCutoffDate,
+  getCompanyAutomationActivationCutoff,
   getCompanyGmailSyncBaseline,
 } from '@/lib/services/automationConnectionService';
 import { getGoogleProviderForCompany } from './emailProviderFactory';
 import { GoogleProvider } from './GoogleProvider';
 import {
-  isEmailIdInMemory,
   isMessageAlreadyProcessed,
   ProcessInboundEmailResult,
   recordEmailMessageStatusInConnection,
+  recordTerminalNoReplyInboundEmail,
 } from './emailInboundService';
 import { extractEmailAddress } from './emailClassifier';
-import { emailProcessingQueue } from './emailProcessingQueue';
+import { compareEmailChronology, emailProcessingQueue } from './emailProcessingQueue';
 
 const BASE_GMAIL_INBOX_QUERY =
   'in:inbox is:unread -category:promotions -category:social -category:updates -category:forums -from:me -is:spam -is:trash';
@@ -56,6 +56,7 @@ export async function syncGmailCandidateMessagesFIFO(params: {
   companyId: string;
   candidateMessageIds: string[];
   cutoffDate: Date;
+  activationCutoffDate?: Date | null;
   provider: GoogleProvider;
   ownMailboxEmail?: string;
   logPrefix?: string;
@@ -64,10 +65,19 @@ export async function syncGmailCandidateMessagesFIFO(params: {
     companyId,
     candidateMessageIds,
     cutoffDate,
+    activationCutoffDate,
     provider,
     ownMailboxEmail,
     logPrefix = '[Gmail Sync]',
   } = params;
+
+  const resolvedActivationInfo = await getCompanyAutomationActivationCutoff(companyId);
+  const effectiveActivationCutoff =
+    activationCutoffDate !== undefined
+      ? activationCutoffDate
+      : resolvedActivationInfo.isAutomationEnabled
+        ? resolvedActivationInfo.effectiveReplyCutoff
+        : null;
 
   const uniqueCandidateIds = Array.from(new Set(candidateMessageIds.filter(Boolean)));
   const normalizedOwnEmail = ownMailboxEmail ? ownMailboxEmail.toLowerCase().trim() : '';
@@ -88,16 +98,6 @@ export async function syncGmailCandidateMessagesFIFO(params: {
   for (const msgId of uniqueCandidateIds) {
     counts.total++;
     try {
-      if (isEmailIdInMemory(msgId)) {
-        counts.duplicates++;
-        processedResults.push({
-          messageId: msgId,
-          status: 'duplicate_ignored',
-          skipped: true,
-        });
-        continue;
-      }
-
       const alreadyProcessed = await isMessageAlreadyProcessed(msgId, msgId, companyId, provider);
       if (alreadyProcessed) {
         counts.duplicates++;
@@ -152,6 +152,33 @@ export async function syncGmailCandidateMessagesFIFO(params: {
         continue;
       }
 
+      if (effectiveActivationCutoff && emailTimestamp < effectiveActivationCutoff.getTime()) {
+        const parsedPreAct = await provider.fetchMessage(msgId).catch(() => null);
+        if (parsedPreAct) {
+          const gmailId = (parsedPreAct.metadata?.gmailMessageId as string) || msgId;
+          await recordTerminalNoReplyInboundEmail({
+            companyId,
+            inbound: parsedPreAct,
+            gmailMsgId: gmailId,
+            rawMsgId: parsedPreAct.messageId || gmailId,
+            gmailThreadId: (parsedPreAct.metadata?.gmailThreadId as string) || meta.threadId,
+            receivedEpochMs: emailTimestamp,
+            chatStatus: 'no_reply_pre_activation',
+            processedStatus: 'no_reply_needed',
+            reason: `Received (${new Date(emailTimestamp).toISOString()}) prior to automation activation cutoff (${effectiveActivationCutoff.toISOString()})`,
+          }).catch(() => {});
+        }
+        historicalEmailsRejected++;
+        counts.skipped++;
+        processedResults.push({
+          messageId: msgId,
+          status: 'skipped_before_activation_date',
+          skipped: true,
+          replySent: false,
+        });
+        continue;
+      }
+
       const rawHighRes = (meta as { internalDateMicros?: string | number | bigint }).internalDateMicros;
       const precisionMicros =
         typeof rawHighRes === 'bigint'
@@ -173,20 +200,14 @@ export async function syncGmailCandidateMessagesFIFO(params: {
     }
   }
 
-  // Stage 2: Enforce strict FIFO chronological ordering:
-  // Date -> Hour & minute -> Second -> Millisecond -> Sub-ms precision -> Deterministic message ID tie-breaker
-  eligibleCandidates.sort((a, b) => {
-    if (a.internalDate !== b.internalDate) {
-      return a.internalDate - b.internalDate;
-    }
-    if (a.precisionMicros !== b.precisionMicros) {
-      return a.precisionMicros < b.precisionMicros ? -1 : 1;
-    }
-    if (a.msgId !== b.msgId) {
-      return a.msgId < b.msgId ? -1 : 1;
-    }
-    return 0;
-  });
+  // Stage 2: Enforce strict FIFO chronological ordering using shared comparator:
+  // (internalDate ms, optional sub-ms precision, deterministic messageId tie-breaker)
+  eligibleCandidates.sort((a, b) =>
+    compareEmailChronology(
+      { receivedTimestamp: a.internalDate, precisionMicros: a.precisionMicros, messageId: a.msgId },
+      { receivedTimestamp: b.internalDate, precisionMicros: b.precisionMicros, messageId: b.msgId }
+    )
+  );
 
   // Stage 3: Fetch full payloads in FIFO order and dispatch sequentially through the durable per-company queue
   for (const candidate of eligibleCandidates) {
@@ -352,14 +373,23 @@ export async function syncCompanyGmailMailbox(params: {
     return 0;
   });
 
-  // 2. Fail closed if connection cutoff timestamp is unknown
-  const cutoffDate = await getCompanyGmailCutoffDate(companyId);
+  // 2. Fail closed if connection cutoff timestamp (connectedAt) is unknown
+  const activationInfo = await getCompanyAutomationActivationCutoff(companyId);
+  const cutoffDate = activationInfo.connectedAt;
   if (!cutoffDate) {
+    console.warn(`${logPrefix} Fail-closed warning: connectedAt is null for company ${companyId}; sync aborted.`);
     throw new Error(
-      'Gmail connection timestamp is unknown. Synchronization paused to prevent unverified historical ingestion.'
+      'Gmail connection timestamp (connectedAt) is unknown. Synchronization paused (fail closed) to prevent unverified historical ingestion.'
     );
   }
-  const cutoffUnixSeconds = Math.floor(cutoffDate.getTime() / 1000);
+  const effectiveActivationCutoff = activationInfo.isAutomationEnabled
+    ? activationInfo.effectiveReplyCutoff
+    : null;
+  const gmailSearchCutoffDate =
+    effectiveActivationCutoff && effectiveActivationCutoff.getTime() > cutoffDate.getTime()
+      ? effectiveActivationCutoff
+      : cutoffDate;
+  const cutoffUnixSeconds = Math.floor(gmailSearchCutoffDate.getTime() / 1000);
 
   const { historyId: storedHistoryId, initialHistoryId } = await getCompanyGmailSyncBaseline(companyId);
   const connection = await prisma.automationConnection.findUnique({
@@ -441,6 +471,7 @@ export async function syncCompanyGmailMailbox(params: {
     companyId,
     candidateMessageIds: candidateIds,
     cutoffDate,
+    activationCutoffDate: effectiveActivationCutoff,
     provider,
     ownMailboxEmail,
     logPrefix,

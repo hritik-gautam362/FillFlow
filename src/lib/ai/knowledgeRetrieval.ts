@@ -308,7 +308,8 @@ export function extractBestExcerpt(content: string, keywords: string[], maxChars
 export function computeHybridRelevance(
   question: ExtractedQuestion,
   candidate: RawKnowledgeCandidate,
-  asOfDate: Date
+  asOfDate: Date,
+  options?: { skipUnverifiedPenalty?: boolean }
 ): {
   similarityScore: number;
   lexicalScore: number;
@@ -403,21 +404,22 @@ export function computeHybridRelevance(
   const lexicalScore = Math.min(1.0, Math.max(0, rawLexical * 0.6 + tokenCoverage * 0.4));
 
   // 1B. Cross-domain mismatch rejection:
-  // Product questions must retrieve product information, not unrelated custom services!
+  // Only block unrelated custom agency/consulting/development items when there is zero lexical evidence;
+  // never suppress FillFlow's standard "services" (Products & Services) category for product questions.
   const isProductQuestion =
     question.intentCategory === 'PRODUCT_SPECIFICATION' ||
     /\b(?:product|products|item|items|catalog|catalogue)\b/i.test(question.questionText);
 
-  const isServiceCandidate =
-    candidate.category.toUpperCase().includes('SERVICE') ||
-    candidate.category.toUpperCase().includes('CONSULTING') ||
-    candidate.category.toUpperCase().includes('DEVELOPMENT');
+  const cCategoryUpper = candidate.category.toUpperCase();
+  const isCustomConsultingCandidate =
+    cCategoryUpper.includes('CONSULTING') ||
+    cCategoryUpper.includes('DEVELOPMENT');
 
   const candidateMentionsProducts =
     /\b(?:product|products|item|items|catalog|catalogue|goods|merchandise)\b/i.test(candidate.title) ||
     /\b(?:product|products|item|items|catalog|catalogue|goods|merchandise)\b/i.test(candidate.content);
 
-  if (isProductQuestion && isServiceCandidate && !candidateMentionsProducts) {
+  if (isProductQuestion && isCustomConsultingCandidate && !candidateMentionsProducts && lexicalScore === 0) {
     return {
       similarityScore: 0.05,
       lexicalScore: 0.05,
@@ -456,12 +458,12 @@ export function computeHybridRelevance(
 
   if (
     (qIntent === 'PRICING' && (cCategory.includes('PRICING') || cCategory.includes('FINANCIAL') || cCategory.includes('SERVICE') || cCategory.includes('PACKAGE') || cCategory.includes('CORPORATE'))) ||
-    (qIntent === 'DELIVERY_OR_SHIPPING' && (cCategory.includes('DELIVERY') || cCategory.includes('SHIPPING') || cCategory.includes('OPERATIONS') || cCategory.includes('LOGISTICS'))) ||
-    (qIntent === 'TIMELINE_OR_DEADLINE' && (cCategory.includes('HOURS') || cCategory.includes('OPERATION') || cCategory.includes('AVAILABILITY') || cCategory.includes('DELIVERY') || cCategory.includes('TIMELINE') || cCategory.includes('POLICY') || cCategory.includes('NOTICE') || cCategory.includes('TERMS'))) ||
+    (qIntent === 'DELIVERY_OR_SHIPPING' && (cCategory.includes('DELIVERY') || cCategory.includes('SHIPPING') || cCategory.includes('OPERATIONS') || cCategory.includes('LOGISTICS') || cCategory.includes('POLICY') || cCategory.includes('POLICIES'))) ||
+    (qIntent === 'TIMELINE_OR_DEADLINE' && (cCategory.includes('HOURS') || cCategory.includes('OPERATION') || cCategory.includes('AVAILABILITY') || cCategory.includes('DELIVERY') || cCategory.includes('TIMELINE') || cCategory.includes('POLICY') || cCategory.includes('POLICIES') || cCategory.includes('NOTICE') || cCategory.includes('TERMS'))) ||
     (qIntent === 'CUSTOM_ORDER' && (cCategory.includes('SERVICE') || cCategory.includes('CUSTOM') || cCategory.includes('PRODUCT') || cCategory.includes('PRICING') || cCategory.includes('MENU'))) ||
-    (qIntent === 'POLICY_OR_TERMS' && (cCategory.includes('POLICY') || cCategory.includes('TERMS') || cCategory.includes('SLA') || cCategory.includes('LEGAL') || cCategory.includes('DELIVERY'))) ||
-    (qIntent === 'DISCOUNT_OR_COMMISSION' && (cCategory.includes('PRICING') || cCategory.includes('DISCOUNT') || cCategory.includes('PARTNERSHIP') || cCategory.includes('POLICY') || cCategory.includes('LEGAL'))) ||
-    (qIntent === 'PRODUCT_SPECIFICATION' && (cCategory.includes('PRODUCT') || cCategory.includes('POLICY') || cCategory.includes('MENU') || cCategory.includes('DIETARY') || cCategory.includes('ALLERGEN') || cCategory.includes('SPEC') || cCategory.includes('PRICING')))
+    (qIntent === 'POLICY_OR_TERMS' && (cCategory.includes('POLICY') || cCategory.includes('POLICIES') || cCategory.includes('REFUND') || cCategory.includes('RETURN') || cCategory.includes('SLA') || cCategory.includes('LEGAL') || cCategory.includes('DELIVERY') || cCategory.includes('TERMS'))) ||
+    (qIntent === 'DISCOUNT_OR_COMMISSION' && (cCategory.includes('PRICING') || cCategory.includes('DISCOUNT') || cCategory.includes('PARTNERSHIP') || cCategory.includes('POLICY') || cCategory.includes('POLICIES') || cCategory.includes('LEGAL'))) ||
+    (qIntent === 'PRODUCT_SPECIFICATION' && (cCategory.includes('PRODUCT') || cCategory.includes('SERVICE') || cCategory.includes('POLICY') || cCategory.includes('POLICIES') || cCategory.includes('MENU') || cCategory.includes('DIETARY') || cCategory.includes('ALLERGEN') || cCategory.includes('SPEC') || cCategory.includes('PRICING')))
   ) {
     semanticScore += 0.35;
   }
@@ -484,8 +486,8 @@ export function computeHybridRelevance(
   // Combined score: 65% lexical evidence + 35% semantic intent alignment
   let rawCombined = lexicalScore * 0.65 + semanticScore * 0.35;
 
-  // Penalize unverified knowledge heavily (0.4x multiplier) so it cannot overpower verified facts
-  if (isUnverified) {
+  // Penalize unverified knowledge unless caller explicitly requested includeUnverified: true
+  if (isUnverified && !options?.skipUnverifiedPenalty) {
     rawCombined *= 0.4;
   }
 
@@ -748,7 +750,9 @@ export async function retrieveEvidenceForQuestion(
       isExpired,
       isNotYetEffective,
       isUnverified,
-    } = computeHybridRelevance(question, candidate, asOfDate);
+    } = computeHybridRelevance(question, candidate, asOfDate, {
+      skipUnverifiedPenalty: options?.includeUnverified === true,
+    });
 
     if (isExpired) expiredCount++;
     if (isUnverified) unverifiedCount++;

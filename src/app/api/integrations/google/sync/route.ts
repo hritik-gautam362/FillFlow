@@ -8,6 +8,10 @@ import {
   getEmailReceivedTimestamp,
 } from '@/lib/services/email/emailInboundService';
 import { syncCompanyGmailMailbox } from '@/lib/services/email/gmailSyncService';
+import {
+  evaluateCompanyAutomationReadiness,
+  isCompanyInboundAutomationAllowed,
+} from '@/lib/services/companyProfileCompletionService';
 import { successResponse, errorResponse, handleApiError } from '@/lib/api-response';
 
 export const dynamic = 'force-dynamic';
@@ -182,7 +186,13 @@ export async function POST(request: NextRequest) {
 
     // -------------------------------------------------------------------------
     // STANDARD / LIVE DISCOVERY PIPELINE (Strict FIFO + Queue + History Cursor)
+    // Enforce central company readiness + explicit activation gate before syncing live inbox
     // -------------------------------------------------------------------------
+    const readiness = await evaluateCompanyAutomationReadiness(companyId);
+    if (!isCompanyInboundAutomationAllowed(readiness)) {
+      return errorResponse(readiness.statusReason, 400);
+    }
+
     const syncResult = await syncCompanyGmailMailbox({
       companyId,
       maxResults: 20,

@@ -75,6 +75,7 @@ model Company {
   onboardingCompleted   Boolean   @default(false)
   onboardingStep        Int       @default(1)
   onboardingCompletedAt DateTime?
+  profileComplete       Boolean   @default(false)
   createdAt             DateTime  @default(now())
   updatedAt             DateTime  @updatedAt
 
@@ -96,6 +97,7 @@ model Company {
   AiEvidenceReference     AiEvidenceReference[]
   quotaReservations       AutomationQuotaReservation[]
   regenerationOperations  AiRegenerationOperation[]
+  processedInboundEmails  ProcessedInboundEmail[]
 }
 
 model User {
@@ -114,12 +116,13 @@ model User {
 }
 
 model AutomationConnection {
-  id             String           @id @default(cuid())
-  companyId      String
-  company        Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  automationType AutomationType
-  status         ConnectionStatus @default(not_connected)
-  provider       String?
+  id                String           @id @default(cuid())
+  companyId         String
+  company           Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  automationType    AutomationType
+  status            ConnectionStatus @default(not_connected)
+  automationEnabled Boolean          @default(false)
+  provider          String?
   externalId     String?
   displayName    String?
   metadata       Json?
@@ -562,5 +565,20 @@ model AiRegenerationOperation {
   @@index([companyId, status])
   @@index([approvalItemIdSnapshot, status])
   @@index([leaseExpiresAt])
+}
+
+model ProcessedInboundEmail {
+  id             String   @id @default(cuid())
+  companyId      String
+  company        Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  gmailMessageId String
+  threadId       String?
+  status         String   @default("processing")
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@unique([companyId, gmailMessageId])
+  @@index([companyId])
+  @@index([status, updatedAt])
 }
 

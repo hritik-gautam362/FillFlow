@@ -375,7 +375,7 @@ const SERVICE_INQUIRY_PATTERNS = [
   /\b(looking\s+for\s+a\s+(vendor|agency|provider|contractor|firm|partner))\b/i,
   /\b(query\s+for\s+the\s+website)\b/i,
   /\b(inquir(y|ing)\s+about\s+(your\s+)?([a-z\s]+)?services?)\b/i,
-  /\b(interested\s+in\s+(your\s+)?([a-z\s]+)?services?)\b/i,
+  /\b(interested\s+in\s+(?:your\s+)?(?:[a-z0-9-]+\s+){0,4}(?:services?|products?|packages?|plans?|offerings?|website|app|software))\b/i,
   /\b(inquiry\s+on\s+([a-z\s]+)?(suite|service|platform))\b/i,
   /\b(do\s+you\s+(?:offer|provide|handle|do)|can\s+you\s+provide)\s+([a-z\s]+)?(services?|development|solutions?)\b/i,
   /\b(do\s+you\s+(?:also\s+)?(?:offer|provide|handle|do)|can\s+you\s+(?:also\s+)?(?:provide|offer|handle|do))\s+([a-z\s]+)?(services?|development|solutions?|photography|photoshoot|videography|plumbing|catering|consulting|repairs?|cleaning|design|audit)\b/i,
@@ -766,6 +766,110 @@ export function hasPromotionalAdvertisementSignal(
   }
 
   return { matches: false };
+}
+
+/**
+ * Returns true if the message originates from a no-reply/automated daemon address
+ * or contains RFC auto-reply / bulk suppression headers.
+ * Such emails must never receive an auto-reply.
+ */
+export function isAutoReplySuppressedSenderOrHeaders(email: ParsedInboundEmail): boolean {
+  const sender = (email.sender || '').toLowerCase().trim();
+  if (/^(noreply|no-reply|donotreply|do-not-reply|mailer-daemon|postmaster)@/i.test(sender)) {
+    return true;
+  }
+
+  const rawHeaders = email.rawHeaders || {};
+  const headersLower: Record<string, string> = {};
+  for (const [k, v] of Object.entries(rawHeaders)) {
+    headersLower[k.toLowerCase()] = String(v).toLowerCase();
+  }
+
+  const autoSubmitted = headersLower['auto-submitted'];
+  if (autoSubmitted && autoSubmitted.trim() !== 'no') {
+    return true;
+  }
+  if (
+    headersLower['x-autoreply'] ||
+    headersLower['x-autorespond'] ||
+    headersLower['x-auto-response-suppress']
+  ) {
+    return true;
+  }
+
+  const precedence = (headersLower['precedence'] || '').trim();
+  if (['bulk', 'list', 'junk'].includes(precedence)) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Checks whether an email contains a detectable genuine customer question or inquiry.
+ */
+export function hasDetectableCustomerQuestion(email: ParsedInboundEmail): boolean {
+  const subject = (email.subject || '').trim();
+  const body = (email.text || '').trim();
+  const correspondence = hasLegitimateBusinessCorrespondenceSignal(subject, body);
+  if (correspondence.matches) return true;
+
+  if (!body && !subject) return false;
+  if (COURTESY_CLOSING_PATTERNS.some((p) => p.test(body))) return false;
+  if (AUTOMATED_SUBJECT_PATTERNS.some((p) => p.test(subject)) && !body.includes('?')) {
+    return false;
+  }
+
+  const normalized = `${subject}\n${body}`;
+  if (body.includes('?')) {
+    return /\b(?:what|which|who|where|when|how|do|does|did|can|could|would|will|is|are|pricing|price|cost|service|services|product|products|policy|refund|delivery|support)\b/i.test(
+      normalized
+    );
+  }
+
+  return /\b(?:could\s+you|can\s+you|please\s+(?:tell|share|send|explain|confirm)|let\s+me\s+know|what\s+is\s+your|what\s+are\s+your)\b/i.test(
+    normalized
+  );
+}
+
+/**
+ * Advertisement-only gate: returns skip=true ONLY for genuine advertisements
+ * or promotional blasts/scams. Transactional, automated, newsletter, uncertain,
+ * and customer inquiry emails are NEVER skipped as advertisements.
+ */
+export function shouldSkipAsAdvertisement(
+  email: ParsedInboundEmail,
+  result: ClassificationResult
+): { skip: boolean; reason?: string } {
+  const subject = (email.subject || '').trim();
+  const body = (email.text || '').trim();
+  const senderLower = (email.sender || '').toLowerCase().trim();
+  const isHardNoReply = /^(noreply|no-reply|donotreply|do-not-reply|mailer-daemon|postmaster)@/i.test(senderLower);
+  const correspondence = hasLegitimateBusinessCorrespondenceSignal(subject, body);
+
+  if (correspondence.matches && !isHardNoReply) {
+    return { skip: false };
+  }
+
+  if (result.classification === 'PROMOTIONAL') {
+    return { skip: true, reason: result.reason || 'Confirmed promotional advertisement' };
+  }
+
+  const promoAdSignal = hasPromotionalAdvertisementSignal(email);
+  const isInvestmentScam = INVESTMENT_SPAM_PATTERNS.some((p) => p.test(`${subject} ${body}`));
+  const isPromoReason = /\b(advertis|promotional|marketing\s+blast|unsolicited\s+(?:sales|offer|pitch)|cold\s+pitch|scam|phishing|lottery)\b/i.test(
+    result.reason || ''
+  );
+
+  if (result.classification === 'SPAM' && (promoAdSignal.matches || isInvestmentScam || isPromoReason)) {
+    return { skip: true, reason: result.reason || promoAdSignal.reason || 'Confirmed promotional spam/ad blast' };
+  }
+
+  if (promoAdSignal.matches || isInvestmentScam) {
+    return { skip: true, reason: promoAdSignal.reason || 'Confirmed promotional advertisement content' };
+  }
+
+  return { skip: false };
 }
 
 function hasPlausibleBusinessSignal(email: ParsedInboundEmail, combinedText: string): boolean {
@@ -1632,11 +1736,11 @@ export function classifyDeterministically(
     if (pattern.test(trimmedBody) || pattern.test(normalizedBody) || (pattern.test(subject) && trimmedBody.length < 15)) {
       return {
         classification: 'UNCERTAIN',
-        category: 'irrelevant',
-        reason: `Vague greeting ("${trimmedBody}") without project or business inquiry details`,
+        category: 'client_inquiry',
+        reason: `Vague greeting ("${trimmedBody}") — route for clarification question`,
         confidence: 0.4,
         deterministic: true,
-        requiresReply: false,
+        requiresReply: true,
         intent: 'unknown',
       };
     }
@@ -1697,24 +1801,26 @@ export async function classifyWithAi(
     return {
       classification: 'CUSTOMER_INQUIRY',
       category: 'client_inquiry',
-      reason: 'AI test mode mock fallback',
-      confidence: 0.5,
-      deterministic: false,
-      requiresReply: false,
-      intent: 'unknown',
+      reason: 'Keyword fallback classification (no AI key in test mode)',
+      confidence: 0.65,
+      deterministic: true,
+      requiresReply: true,
+      intent: 'general_inquiry',
     };
   }
 
   const apiKey = process.env.AI_API_KEY;
   if (!apiKey || apiKey === 'your_gemini_api_key_here') {
+    const combinedText = `${email.subject || ''} ${email.text || ''}`.trim();
+    const hasBusiness = hasPlausibleBusinessSignal(email, combinedText) || hasDetectableCustomerQuestion(email);
     return {
-      classification: 'UNCERTAIN',
-      category: 'irrelevant',
-      reason: 'AI key not available for ambiguous email classification',
-      confidence: 0.5,
-      deterministic: false,
-      requiresReply: false,
-      intent: 'unknown',
+      classification: hasBusiness ? 'CUSTOMER_INQUIRY' : 'UNCERTAIN',
+      category: 'client_inquiry',
+      reason: 'Keyword fallback classification (AI key unavailable)',
+      confidence: 0.6,
+      deterministic: true,
+      requiresReply: !isAutoReplySuppressedSenderOrHeaders(email),
+      intent: 'general_inquiry',
     };
   }
 
@@ -1827,21 +1933,20 @@ ${(email.text || '').substring(0, 1200)}${threadSummary}
     // Higher confidence threshold for messages in the Spam folder
     const minConfidence = isSpamFolder ? 0.85 : 0.75;
 
-    // If classification is ambiguous or confidence is low, classify as NEEDS_REVIEW
+    // Never skip uncertain/low-confidence business emails: keep processable so keyword fallback/clarification handles them
     if (confidence < 0.65 || classification === 'UNCERTAIN') {
-      classification = 'NEEDS_REVIEW';
+      classification = 'UNCERTAIN';
     }
 
-    // Never silently discard a potential customer inquiry due to borderline confidence; send for human review instead
-    if (classification === 'CUSTOMER_INQUIRY' && confidence < minConfidence) {
-      classification = 'NEEDS_REVIEW';
+    if (classification === 'NEEDS_REVIEW' || (classification === 'CUSTOMER_INQUIRY' && confidence < minConfidence)) {
+      classification = isSpamFolder ? 'SPAM' : 'CUSTOMER_INQUIRY';
     }
 
-    const isCustomerInquiry = classification === 'CUSTOMER_INQUIRY';
-    const requiresReply = isCustomerInquiry;
+    const isAdOrClosed = ['PROMOTIONAL', 'SPAM', 'IRRELEVANT'].includes(classification);
+    const requiresReply = !isAdOrClosed && !['AUTOMATED', 'NEWSLETTER'].includes(classification);
     const intent: EmailIntent = typeof parsed.intent === 'string'
       ? parsed.intent as EmailIntent
-      : (isCustomerInquiry ? 'general_inquiry' : 'spam_promo');
+      : (!isAdOrClosed ? 'general_inquiry' : 'spam_promo');
 
     return {
       classification,
@@ -1855,8 +1960,8 @@ ${(email.text || '').substring(0, 1200)}${threadSummary}
   } catch (err) {
     console.error('[Email Classifier] Gemini classification failed:', (err as Error).message);
     const combinedText = `${email.subject || ''} ${email.text || ''}`.trim();
-    if (!isSpamFolder && hasPlausibleBusinessSignal(email, combinedText)) {
-      console.warn('[Email Classifier] Gemini failed but message has plausible business signals. Recovering as CUSTOMER_INQUIRY.');
+    const isSuppressed = isAutoReplySuppressedSenderOrHeaders(email);
+    if (!isSpamFolder && (hasPlausibleBusinessSignal(email, combinedText) || hasDetectableCustomerQuestion(email))) {
       let inferredIntent: EmailIntent = 'general_inquiry';
       if (/\b(partner|partnership|collaborat|refer\s+client|referral)\b/i.test(combinedText)) {
         inferredIntent = 'partnership';
@@ -1870,20 +1975,20 @@ ${(email.text || '').substring(0, 1200)}${threadSummary}
       return {
         classification: 'CUSTOMER_INQUIRY',
         category: 'client_inquiry',
-        reason: `AI classification fallback with genuine business signals: ${(err as Error).message}`,
-        confidence: 0.8,
-        deterministic: false,
-        requiresReply: true,
+        reason: `AI classification keyword fallback with inquiry signals: ${(err as Error).message}`,
+        confidence: 0.75,
+        deterministic: true,
+        requiresReply: !isSuppressed,
         intent: inferredIntent,
       };
     }
     return {
-      classification: 'NEEDS_REVIEW',
-      category: 'irrelevant',
-      reason: `AI classification uncertain - held for review: ${(err as Error).message}`,
-      confidence: 0.5,
-      deterministic: false,
-      requiresReply: false,
+      classification: isSpamFolder ? 'SPAM' : 'UNCERTAIN',
+      category: isSpamFolder ? 'spam_or_promotion' : 'client_inquiry',
+      reason: `AI classification keyword fallback: ${(err as Error).message}`,
+      confidence: 0.55,
+      deterministic: true,
+      requiresReply: !isSpamFolder && !isSuppressed,
       intent: 'unknown',
     };
   }
@@ -1934,15 +2039,14 @@ export async function classifyInboundEmail(
   const bodyText = (email.text || '').trim();
   const correspondenceSignal = hasLegitimateBusinessCorrespondenceSignal(subjectText, bodyText);
   const hasHumanSupportProblem = HUMAN_SUPPORT_OR_PROBLEM_INDICATORS.test(`${subjectText} ${bodyText}`);
-  const senderLower = (email.sender || '').toLowerCase().trim();
-  const isHardNoReply = /^(noreply|no-reply|donotreply|do-not-reply|mailer-daemon|postmaster)@/i.test(senderLower);
+  const suppressedAutoReply = isAutoReplySuppressedSenderOrHeaders(email);
 
   // Advertisement-only skip policy: skip ONLY genuine advertisements and promotional blasts.
-  // Never automatically skip every NEWSLETTER/SPAM, and always preserve legitimate business correspondence.
+  // Never skip newsletters, transactional/automated mail, ambiguous messages, or customer inquiries.
   const result = classifyDeterministically(email, options?.threadContext, options?.companyContext)
     || await classifyWithAi(email, options?.threadContext, options?.companyContext, isSpamFolder);
 
-  if ((correspondenceSignal.matches || hasHumanSupportProblem) && !isHardNoReply) {
+  if ((correspondenceSignal.matches || hasHumanSupportProblem) && !suppressedAutoReply) {
     return {
       ...result,
       classification: 'CUSTOMER_INQUIRY',
@@ -1958,39 +2062,55 @@ export async function classifyInboundEmail(
     };
   }
 
-  const promoAdSignal = hasPromotionalAdvertisementSignal(email);
-  const isInvestmentScam = INVESTMENT_SPAM_PATTERNS.some((p) => p.test(`${subjectText} ${bodyText}`));
-  const isExplicitAiAdReason =
-    !result.deterministic &&
-    /\b(advertis|promotional\s+blast|marketing\s+blast|unsolicited\s+(?:sales|offer|pitch)|cold\s+pitch|discount\s+offer|promo\s+blast|scam|phishing|lottery|gambling)\b/i.test(
-      result.reason || ''
-    );
-
-  if (
-    result.classification === 'PROMOTIONAL' ||
-    promoAdSignal.matches ||
-    isInvestmentScam ||
-    ((result.classification === 'NEWSLETTER' || result.classification === 'SPAM') && isExplicitAiAdReason)
-  ) {
+  const adCheck = shouldSkipAsAdvertisement(email, result);
+  if (adCheck.skip) {
     return {
       ...result,
       classification: result.classification === 'SPAM' ? 'SPAM' : 'PROMOTIONAL',
       category: 'spam_or_promotion',
       requiresReply: false,
       intent: 'spam_promo',
-      reason: promoAdSignal.reason || result.reason,
+      reason: adCheck.reason || result.reason,
+    };
+  }
+
+  // AUTOMATED and non-promotional NEWSLETTER emails are ALWAYS processed (never skipped as ads),
+  // and send NO reply unless a genuine customer question is detected (and never to noreply/bulk headers).
+  if (result.classification === 'AUTOMATED' || result.classification === 'NEWSLETTER') {
+    const hasQuestion = hasDetectableCustomerQuestion(email);
+    const shouldReply = !suppressedAutoReply && hasQuestion;
+    return {
+      ...result,
+      classification: result.classification,
+      category: result.classification === 'AUTOMATED' ? 'automated' : 'spam_or_promotion',
+      requiresReply: shouldReply,
+      intent: shouldReply ? 'general_inquiry' : result.intent,
+      reason: shouldReply
+        ? `${result.reason} (genuine customer question detected; processing reply)`
+        : `${result.reason} (processed without auto-reply; recorded in conversations)`,
+    };
+  }
+
+  // Courtesy acknowledgments or explicitly non-ad TRASH/Social/Forums do not auto-reply
+  if (
+    result.intent === 'courtesy' ||
+    (result.classification === 'IRRELEVANT' && result.requiresReply === false)
+  ) {
+    return {
+      ...result,
+      requiresReply: false,
     };
   }
 
   return {
     ...result,
-    classification: 'CUSTOMER_INQUIRY',
+    classification: result.classification === 'UNCERTAIN' ? 'UNCERTAIN' : 'CUSTOMER_INQUIRY',
     category: 'client_inquiry',
-    confidence: Math.max(result.confidence, 0.70),
-    requiresReply: true,
-    intent: result.intent && !['spam_promo', 'automated', 'courtesy', 'unknown'].includes(result.intent)
+    confidence: Math.max(result.confidence, 0.65),
+    requiresReply: !suppressedAutoReply,
+    intent: result.intent && !['spam_promo', 'automated', 'courtesy'].includes(result.intent)
       ? result.intent
       : 'general_inquiry',
-    reason: `Routed for a reply draft under advertisement-only filtering. Original classification: ${result.classification}. ${result.reason}`,
+    reason: result.reason,
   };
 }

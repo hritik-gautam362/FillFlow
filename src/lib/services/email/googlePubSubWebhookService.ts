@@ -179,13 +179,15 @@ export async function handleGooglePubSubWebhook(params: {
     // 6. Verify Gmail connection cutoff timestamp exists (fail-closed if unknown)
     const cutoffDate = await getCompanyGmailCutoffDate(companyId);
     if (!cutoffDate) {
-      console.warn(`[Google Pub/Sub Webhook] Pausing webhook sync: Gmail connection cutoff is unknown for company ${companyId}.`);
+      const cutoffWarn = 'Gmail connection timestamp (connectedAt) is missing. Processing paused (fail closed) until Gmail connection baseline is set.';
+      console.warn(`[Google Pub/Sub Webhook] ${cutoffWarn} (company=${companyId})`);
       return {
         statusCode: 200,
         responseBody: {
           success: false,
           status: 'connection_cutoff_unknown',
-          message: 'Gmail connection timestamp is unknown. Processing paused to prevent unverified historical ingestion.',
+          warning: cutoffWarn,
+          message: cutoffWarn,
         },
       };
     }

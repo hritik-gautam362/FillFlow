@@ -67,6 +67,7 @@ export async function POST(request: NextRequest) {
         teamSize: teamSize?.trim() || '1-10',
         onboardingCompleted: false,
         onboardingStep: 1,
+        profileComplete: false,
       },
     });
 
@@ -102,6 +103,7 @@ export async function POST(request: NextRequest) {
         companyId: company.id,
         automationType: 'email',
         status: 'not_connected',
+        automationEnabled: false,
         metadata: {
           automationEnabledByCompany: false,
         },

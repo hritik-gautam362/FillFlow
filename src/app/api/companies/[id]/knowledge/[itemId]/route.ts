@@ -8,6 +8,10 @@ import {
 import { requireCompanyAuth } from '@/lib/auth/session';
 import { successResponse, errorResponse, handleApiError } from '@/lib/api-response';
 import { isNonEmptyString } from '@/lib/validators';
+import {
+  isMeaningfulText,
+  syncEmailAutomationReadinessState,
+} from '@/lib/services/companyProfileCompletionService';
 
 type RouteParams = {
   params: Promise<{ id: string; itemId: string }>;
@@ -35,7 +39,15 @@ export async function PATCH(request: NextRequest, { params }: RouteParams) {
       if (!verifiedItem) {
         return errorResponse(`Knowledge item "${itemId}" not found for company.`, 404);
       }
-      return successResponse(verifiedItem, 200);
+      const readiness = await syncEmailAutomationReadinessState(companyId);
+      return successResponse({ ...verifiedItem, readiness }, 200);
+    }
+
+    if (body.title !== undefined && !isMeaningfulText(body.title, 2)) {
+      return errorResponse('Knowledge title cannot be empty or placeholder text.', 400);
+    }
+    if (body.content !== undefined && !isMeaningfulText(body.content, 6)) {
+      return errorResponse('Knowledge content must contain meaningful company details.', 400);
     }
 
     const updated = await updateCompanyKnowledge(companyId, itemId, body);
@@ -43,7 +55,8 @@ export async function PATCH(request: NextRequest, { params }: RouteParams) {
       return errorResponse(`Knowledge item "${itemId}" not found for company.`, 404);
     }
 
-    return successResponse(updated, 200);
+    const readiness = await syncEmailAutomationReadinessState(companyId);
+    return successResponse({ ...updated, readiness }, 200);
   } catch (error) {
     return handleApiError(error);
   }
@@ -69,7 +82,8 @@ export async function DELETE(request: NextRequest, { params }: RouteParams) {
       return errorResponse(`Knowledge item "${itemId}" not found for company.`, 404);
     }
 
-    return successResponse({ deleted: true }, 200);
+    const readiness = await syncEmailAutomationReadinessState(companyId);
+    return successResponse({ deleted: true, readiness }, 200);
   } catch (error) {
     return handleApiError(error);
   }

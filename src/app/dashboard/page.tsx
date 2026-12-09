@@ -9,6 +9,7 @@ import { AutomationAccessOverview } from '@/components/dashboard/AutomationAcces
 import { AiApprovalQueueSection } from '@/components/dashboard/AiApprovalQueueSection';
 import { AiControlCenterSection } from '@/components/dashboard/AiControlCenterSection';
 import { EmailConversationsSection } from '@/components/dashboard/EmailConversationsSection';
+import { CompanyReadinessBanner } from '@/components/dashboard/CompanyReadinessBanner';
 import { formatINR } from '@/lib/formatters';
 
 const BriefDetailModal = dynamic(
@@ -260,6 +261,22 @@ export default function DashboardPage() {
           </div>
         )}
 
+        {/* Dynamic Central Company Information & Email Readiness Status */}
+        {company?.id && (
+          <CompanyReadinessBanner
+            companyId={company.id}
+            variant="dashboard"
+            onAddKnowledgeCategory={(category) => {
+              if (typeof window !== 'undefined') {
+                window.dispatchEvent(
+                  new CustomEvent('fillflow:open-add-knowledge', { detail: { category } })
+                );
+                document.getElementById('ai-control-center')?.scrollIntoView({ behavior: 'smooth' });
+              }
+            }}
+          />
+        )}
+
         {/* AI Approvals Workflow Queue Section */}
         {company?.id && (
           <AiApprovalQueueSection companyId={company.id} />
@@ -277,7 +294,9 @@ export default function DashboardPage() {
 
         {/* Other Email Automation Settings / AI Control Center */}
         {company?.id && (
-          <AiControlCenterSection companyId={company.id} />
+          <div id="ai-control-center">
+            <AiControlCenterSection companyId={company.id} />
+          </div>
         )}
 
         {/* Stats Metrics (All Real DB-Backed) */}

@@ -203,6 +203,97 @@ export async function getCompanyGmailCutoffDate(companyId: string): Promise<Date
   return null;
 }
 
+export interface CompanyActivationCutoffInfo {
+  connectedAt: Date | null;
+  activatedAt: Date | null;
+  effectiveReplyCutoff: Date | null;
+  isAutomationEnabled: boolean;
+  outboundPaused: boolean;
+  usedConnectedAtFallback: boolean;
+}
+
+/**
+ * Resolves the authoritative inbound cutoff timestamps for email automation:
+ * - connectedAt: fail-closed minimum timestamp for any inbound mail ingestion.
+ * - activatedAt: timestamp when email automation was explicitly activated (or resumed).
+ *   For companies enabled prior to automationActivatedAt tracking, falls back to connectedAt.
+ * - effectiveReplyCutoff: max(connectedAt, activatedAt) when enabled; null when disabled.
+ */
+export async function getCompanyAutomationActivationCutoff(
+  companyId: string
+): Promise<CompanyActivationCutoffInfo> {
+  const [connection, permission] = await Promise.all([
+    prisma.automationConnection.findUnique({
+      where: {
+        companyId_automationType: {
+          companyId,
+          automationType: AutomationType.email,
+        },
+      },
+      select: {
+        connectedAt: true,
+        automationEnabled: true,
+        metadata: true,
+      },
+    }),
+    prisma.companyAiPermission.findUnique({
+      where: { companyId },
+      select: { outboundPaused: true },
+    }),
+  ]);
+
+  const connectedAt = await getCompanyGmailCutoffDate(companyId);
+  const meta = (connection?.metadata as Record<string, unknown>) || {};
+  const isAutomationEnabled = Boolean(
+    connection?.automationEnabled === true || meta.automationEnabledByCompany === true
+  );
+  const outboundPaused = Boolean(permission?.outboundPaused || meta.aiOutboundPaused === true);
+
+  let parsedActivatedAt: Date | null = null;
+  if (typeof meta.automationActivatedAt === 'string' && meta.automationActivatedAt.trim()) {
+    const d = new Date(meta.automationActivatedAt.trim());
+    if (!isNaN(d.getTime())) {
+      parsedActivatedAt = d;
+    }
+  }
+
+  if (!connectedAt) {
+    return {
+      connectedAt: null,
+      activatedAt: parsedActivatedAt,
+      effectiveReplyCutoff: null,
+      isAutomationEnabled,
+      outboundPaused,
+      usedConnectedAtFallback: false,
+    };
+  }
+
+  if (!isAutomationEnabled) {
+    return {
+      connectedAt,
+      activatedAt: parsedActivatedAt,
+      effectiveReplyCutoff: null,
+      isAutomationEnabled: false,
+      outboundPaused,
+      usedConnectedAtFallback: false,
+    };
+  }
+
+  const usedConnectedAtFallback = !parsedActivatedAt;
+  const activatedAt = parsedActivatedAt ?? connectedAt;
+  const effectiveReplyCutoff =
+    activatedAt.getTime() > connectedAt.getTime() ? activatedAt : connectedAt;
+
+  return {
+    connectedAt,
+    activatedAt,
+    effectiveReplyCutoff,
+    isAutomationEnabled: true,
+    outboundPaused,
+    usedConnectedAtFallback,
+  };
+}
+
 /**
  * Resolves the immutable Gmail synchronization baseline for a company.
  * Returns cutoffDate, the current active historyId cursor, and the original initialHistoryId baseline.
@@ -341,6 +432,7 @@ export async function getCompanyConnections(companyId: string): Promise<Automati
         companyId,
         automationType: type,
         status: ConnectionStatus.not_connected,
+        automationEnabled: false,
         provider: null,
         externalId: null,
         displayName: null,

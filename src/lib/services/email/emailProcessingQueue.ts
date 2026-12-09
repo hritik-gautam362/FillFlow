@@ -2,7 +2,9 @@ import prisma from '@/lib/prisma';
 import { AutomationType, ConnectionStatus, Prisma } from '@prisma/client';
 import { ParsedInboundEmail, EmailProvider } from './EmailProvider';
 import type { ProcessInboundEmailResult } from './emailInboundService';
-import { getCompanyGmailCutoffDate } from '../automationConnectionService';
+import {
+  getCompanyAutomationActivationCutoff,
+} from '../automationConnectionService';
 
 export interface DurableQueueTask {
   id: string;
@@ -51,6 +53,31 @@ export function extractAuthoritativeInternalDate(inbound: ParsedInboundEmail): n
     if (!isNaN(parsed) && parsed > 0) return parsed;
   }
   return null;
+}
+
+/**
+ * Shared chronological comparator:
+ * Orders strictly by Gmail internalDate ms ascending, optional sub-ms precision,
+ * and deterministic lexicographical messageId tie-breaker.
+ */
+export function compareEmailChronology(
+  a: { receivedTimestamp: number; precisionMicros?: bigint; messageId: string },
+  b: { receivedTimestamp: number; precisionMicros?: bigint; messageId: string }
+): number {
+  if (a.receivedTimestamp !== b.receivedTimestamp) {
+    return a.receivedTimestamp - b.receivedTimestamp;
+  }
+  if (
+    a.precisionMicros !== undefined &&
+    b.precisionMicros !== undefined &&
+    a.precisionMicros !== b.precisionMicros
+  ) {
+    return a.precisionMicros < b.precisionMicros ? -1 : 1;
+  }
+  if (a.messageId !== b.messageId) {
+    return a.messageId < b.messageId ? -1 : 1;
+  }
+  return 0;
 }
 
 /**
@@ -130,14 +157,66 @@ export class EmailProcessingQueue {
       inbound.messageId ||
       ((inbound.metadata?.gmailMessageId as string) ?? `msg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
 
-    // Strict Guard: Prevent historical messages before connection cutoff from entering the queue
-    const cutoffDate = await getCompanyGmailCutoffDate(companyId).catch(() => null);
-    if (cutoffDate && receivedTimestamp > 1_000_000_000_000 && receivedTimestamp < cutoffDate.getTime()) {
+    // Strict Guard: Fail closed if connectedAt cutoff is missing or if email precedes connection/activation cutoff
+    const cutoffInfo = await getCompanyAutomationActivationCutoff(companyId);
+    const cutoffDate = cutoffInfo.connectedAt;
+    if (!cutoffDate) {
+      console.warn(`[EmailProcessingQueue] Fail-closed: Gmail connectedAt is null for company ${companyId}; ignoring ${messageId}.`);
+      return {
+        success: false,
+        status: 'automation_disabled',
+        errorCategory: 'EMAIL_CONNECTION_CUTOFF_UNKNOWN',
+        companyId,
+        errorMessage: 'Gmail connection timestamp (connectedAt) is unknown. Processing paused (fail closed).',
+      };
+    }
+    if (receivedTimestamp > 1_000_000_000_000 && receivedTimestamp < cutoffDate.getTime()) {
       return {
         success: false,
         status: 'skipped_before_connection_date',
         companyId,
+        replySent: false,
         errorMessage: 'Email timestamp is prior to connection cutoff date.',
+      };
+    }
+    if (
+      cutoffInfo.isAutomationEnabled &&
+      cutoffInfo.effectiveReplyCutoff &&
+      receivedTimestamp > 1_000_000_000_000 &&
+      receivedTimestamp < cutoffInfo.effectiveReplyCutoff.getTime()
+    ) {
+      const rawMsgId = inbound.messageId || messageId;
+      const gmailMsgId = (inbound.metadata?.gmailMessageId as string) || messageId;
+      const gmailThreadId = inbound.metadata?.gmailThreadId as string | undefined;
+      const { isMessageAlreadyProcessed, recordTerminalNoReplyInboundEmail } = await import(
+        './emailInboundService'
+      );
+      const alreadyRecorded = await isMessageAlreadyProcessed(
+        gmailMsgId,
+        rawMsgId,
+        companyId,
+        provider,
+        gmailThreadId
+      );
+      if (!alreadyRecorded) {
+        await recordTerminalNoReplyInboundEmail({
+          companyId,
+          inbound,
+          gmailMsgId,
+          rawMsgId,
+          gmailThreadId,
+          receivedEpochMs: receivedTimestamp,
+          chatStatus: 'no_reply_pre_activation',
+          processedStatus: 'no_reply_needed',
+          reason: `Received (${new Date(receivedTimestamp).toISOString()}) prior to automation activation cutoff (${cutoffInfo.effectiveReplyCutoff.toISOString()})`,
+        }).catch(() => {});
+      }
+      return {
+        success: true,
+        status: 'skipped_before_activation_date',
+        companyId,
+        replySent: false,
+        errorMessage: 'Email timestamp is prior to automation activation cutoff date.',
       };
     }
 
@@ -168,13 +247,8 @@ export class EmailProcessingQueue {
     }
     companyQueue.push(task);
 
-    // Deterministic FIFO ordering: oldest internalDate first, then stable messageId
-    companyQueue.sort((a, b) => {
-      if (a.receivedTimestamp !== b.receivedTimestamp) {
-        return a.receivedTimestamp - b.receivedTimestamp;
-      }
-      return a.messageId.localeCompare(b.messageId);
-    });
+    // Deterministic FIFO ordering: shared (internalDate ms, messageId) comparator
+    companyQueue.sort(compareEmailChronology);
 
     // 2. Durably persist task to PostgreSQL asynchronously via serialized queue
     this.enqueueDbWrite(companyId, () => this.persistTaskToDatabase(companyId, task));
@@ -283,12 +357,7 @@ export class EmailProcessingQueue {
             this.completedTaskIds.delete(task.id);
             this.completedTaskIds.delete(task.messageId);
             companyQueue.push(task);
-            companyQueue.sort((a, b) => {
-              if (a.receivedTimestamp !== b.receivedTimestamp) {
-                return a.receivedTimestamp - b.receivedTimestamp;
-              }
-              return a.messageId.localeCompare(b.messageId);
-            });
+            companyQueue.sort(compareEmailChronology);
             this.activeTasks.set(companyId, null);
             continue;
           }
@@ -536,12 +605,7 @@ export class EmailProcessingQueue {
         existingQueue.push(task);
       }
 
-      existingQueue.sort((a, b) => {
-        if (a.receivedTimestamp !== b.receivedTimestamp) {
-          return a.receivedTimestamp - b.receivedTimestamp;
-        }
-        return a.messageId.localeCompare(b.messageId);
-      });
+      existingQueue.sort(compareEmailChronology);
 
       await prisma.$executeRaw`
         UPDATE "AutomationConnection"
@@ -585,12 +649,7 @@ export class EmailProcessingQueue {
         return false;
       });
 
-      pending.sort((a, b) => {
-        if (a.receivedTimestamp !== b.receivedTimestamp) {
-          return a.receivedTimestamp - b.receivedTimestamp;
-        }
-        return a.messageId.localeCompare(b.messageId);
-      });
+      pending.sort(compareEmailChronology);
 
       return pending;
     } catch {
@@ -646,7 +705,7 @@ export class EmailProcessingQueue {
       if (!conn) return;
       const meta = (conn.metadata as Record<string, unknown>) || {};
       const queue = (meta.inboundQueue as DurableQueueTask[]) || [];
-      let item = queue.find((t) => t.id === taskId || t.messageId === taskId);
+      const item = queue.find((t) => t.id === taskId || t.messageId === taskId);
       if (item) {
         item.status = 'completed';
         item.result = result;
@@ -752,12 +811,7 @@ export class EmailProcessingQueue {
       return 0;
     }
 
-    existingQueue.sort((a, b) => {
-      if (a.receivedTimestamp !== b.receivedTimestamp) {
-        return a.receivedTimestamp - b.receivedTimestamp;
-      }
-      return a.messageId.localeCompare(b.messageId);
-    });
+    existingQueue.sort(compareEmailChronology);
 
     this.queues.set(companyId, existingQueue);
     this.processingState.set(companyId, true);
@@ -815,11 +869,20 @@ export class EmailProcessingQueue {
    * Checks if an error is transient and eligible for bounded retry.
    */
   private isRetryableError(err: unknown): boolean {
+    const code = (err as { code?: string })?.code?.toUpperCase() || '';
+    if (['P1001', 'P1002', 'P1008', 'P2024', 'P2034'].includes(code)) {
+      return true;
+    }
     const msg = (err as Error)?.message?.toLowerCase() || '';
     return (
       msg.includes('timeout') ||
       msg.includes('etimedout') ||
       msg.includes('econnreset') ||
+      msg.includes('econnrefused') ||
+      msg.includes('connection') ||
+      msg.includes('pool') ||
+      msg.includes('socket') ||
+      msg.includes('deadlock') ||
       msg.includes('rate limit') ||
       msg.includes('429') ||
       msg.includes('503') ||
