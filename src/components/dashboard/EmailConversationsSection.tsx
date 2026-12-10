@@ -51,7 +51,14 @@ export interface EmailConversationThread {
   lastReplySnippet: string | null;
   receivedAt: string;
   lastActivityAt: string;
-  status: 'replied' | 'outbound_paused' | 'send_failed' | 'no_reply_needed' | 'received';
+  status:
+    | 'replied'
+    | 'outbound_paused'
+    | 'send_failed'
+    | 'needs_owner_attention'
+    | 'no_reply_needed'
+    | 'received';
+  failureReason?: string;
   humanEscalationRequested?: boolean;
   messages: EmailConversationMessageItem[];
 }
@@ -110,6 +117,12 @@ export function EmailConversationsSection({ companyId }: EmailConversationsSecti
         return (
           <Badge variant="outline" className="border-amber-500/30 bg-amber-950/30 text-amber-300 text-[10px]">
             <PauseCircle className="h-3 w-3 mr-1" /> Outbound Paused
+          </Badge>
+        );
+      case 'needs_owner_attention':
+        return (
+          <Badge variant="outline" className="border-amber-500/40 bg-amber-950/40 text-amber-300 text-[10px]">
+            <AlertTriangle className="h-3 w-3 mr-1" /> Needs Owner Attention
           </Badge>
         );
       case 'send_failed':
@@ -316,6 +329,15 @@ export function EmailConversationsSection({ companyId }: EmailConversationsSecti
             </div>
 
             <div className="p-5 overflow-y-auto space-y-4 flex-1 bg-[#070b15]">
+              {selectedThread.status === 'needs_owner_attention' && selectedThread.failureReason && (
+                <div className="p-3 rounded-xl border border-amber-500/30 bg-amber-950/30 text-xs text-amber-200 flex items-start gap-2">
+                  <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
+                  <div>
+                    <div className="font-semibold text-amber-300">Automatic Reply Held — Needs Owner Attention</div>
+                    <div className="text-amber-200/80 mt-0.5">{selectedThread.failureReason}</div>
+                  </div>
+                </div>
+              )}
               {selectedThread.messages.map((m) => {
                 const isAgent = m.sender === 'agent';
                 const isHeld = Boolean(m.isHeldOrDraft);

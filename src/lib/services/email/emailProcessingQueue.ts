@@ -2,6 +2,7 @@ import prisma from '@/lib/prisma';
 import { AutomationType, ConnectionStatus, Prisma } from '@prisma/client';
 import { ParsedInboundEmail, EmailProvider } from './EmailProvider';
 import type { ProcessInboundEmailResult } from './emailInboundService';
+import { EmailReplyGenerationError } from './simpleEmailResponderService';
 import {
   getCompanyAutomationActivationCutoff,
 } from '../automationConnectionService';
@@ -16,6 +17,9 @@ export interface DurableQueueTask {
   status: 'queued' | 'processing' | 'completed' | 'failed';
   retries: number;
   maxRetries: number;
+  aiRetries?: number;
+  nextRetryAt?: number;
+  isAiFailure?: boolean;
   lockedAt?: number;
   workerId?: string;
   result?: ProcessInboundEmailResult;
@@ -112,10 +116,33 @@ export class EmailProcessingQueue {
   private dbWriteChains = new Map<string, Promise<void>>();
   private processor: EmailProcessorFn | null = null;
   private readonly defaultMaxRetries = 2;
+  private readonly defaultAiRetryDelaysMs = [60_000, 180_000, 300_000, 360_000];
+  private aiRetryDelaysMs: number[] = [...this.defaultAiRetryDelaysMs];
+  private inlineWaitThresholdMs = 2_000;
   private readonly lockTtlMs = 60_000;
 
   constructor() {
     this.workerId = `worker_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  }
+
+  setAiRetryConfigForTesting(cfg?: { aiRetryDelaysMs?: number[]; inlineWaitThresholdMs?: number }): void {
+    if (!cfg) {
+      this.aiRetryDelaysMs = [...this.defaultAiRetryDelaysMs];
+      this.inlineWaitThresholdMs = 2_000;
+      return;
+    }
+    this.aiRetryDelaysMs = Array.isArray(cfg.aiRetryDelaysMs)
+      ? [...cfg.aiRetryDelaysMs]
+      : [...this.defaultAiRetryDelaysMs];
+    this.inlineWaitThresholdMs =
+      typeof cfg.inlineWaitThresholdMs === 'number' ? cfg.inlineWaitThresholdMs : 2_000;
+  }
+
+  getAiRetryConfig(): { aiRetryDelaysMs: number[]; inlineWaitThresholdMs: number } {
+    return {
+      aiRetryDelaysMs: [...this.aiRetryDelaysMs],
+      inlineWaitThresholdMs: this.inlineWaitThresholdMs,
+    };
   }
 
   /**
@@ -220,6 +247,39 @@ export class EmailProcessingQueue {
       };
     }
 
+    // Check DB inboundQueue for any deferred AI retry task so cron/webhooks obey backoff window & inherit retries
+    let inheritedRetries = 0;
+    let inheritedAiRetries = 0;
+    let inheritedIsAiFailure = false;
+    try {
+      const existingConn = await prisma.automationConnection.findUnique({
+        where: { companyId_automationType: { companyId, automationType: AutomationType.email } },
+        select: { metadata: true },
+      });
+      const meta = (existingConn?.metadata as Record<string, unknown>) || {};
+      const persistedQueue = (meta.inboundQueue as DurableQueueTask[]) || [];
+      const deferred = persistedQueue.find(
+        (t) => t.messageId === messageId && t.status === 'queued' && (t.aiRetries || 0) > 0
+      );
+      if (deferred) {
+        if (deferred.nextRetryAt && Date.now() < deferred.nextRetryAt) {
+          return {
+            success: false,
+            status: 'error',
+            errorCategory: 'EMAIL_PROVIDER_ERROR',
+            errorMessage: `AI retry #${deferred.aiRetries} deferred until ${new Date(deferred.nextRetryAt).toISOString()}`,
+            companyId,
+            replySent: false,
+          };
+        }
+        inheritedRetries = deferred.retries || 0;
+        inheritedAiRetries = deferred.aiRetries || 0;
+        inheritedIsAiFailure = Boolean(deferred.isAiFailure);
+      }
+    } catch {
+      // ignore read errors on enqueue check
+    }
+
     const taskId = `task_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
 
     const task: DurableQueueTask = {
@@ -230,8 +290,10 @@ export class EmailProcessingQueue {
       receivedTimestamp,
       enqueuedAt: Date.now(),
       status: 'queued',
-      retries: 0,
+      retries: inheritedRetries,
       maxRetries,
+      ...(inheritedAiRetries > 0 ? { aiRetries: inheritedAiRetries } : {}),
+      ...(inheritedIsAiFailure ? { isAiFailure: true } : {}),
       workerId: this.workerId,
     };
 
@@ -347,13 +409,71 @@ export class EmailProcessingQueue {
             (taskErr as Error).message || taskErr
           );
 
-          // Retry logic for bounded transient errors
-          if (task.retries < task.maxRetries && this.isRetryableError(taskErr)) {
+          const isNonRetryableAiConfigErr =
+            taskErr instanceof EmailReplyGenerationError && !taskErr.retryable;
+          const isAiError = this.isAiRetryableError(taskErr);
+
+          // 1. Longer AI error backoff (~15m total over [1m, 3m, 5m, 6m]) before needs_owner_attention
+          if (isAiError && !isNonRetryableAiConfigErr) {
+            const currentAiRetries = task.aiRetries || 0;
+            if (currentAiRetries < this.aiRetryDelaysMs.length) {
+              const delayMs = this.aiRetryDelaysMs[currentAiRetries];
+              task.aiRetries = currentAiRetries + 1;
+              task.retries = task.aiRetries;
+              task.isAiFailure = true;
+              task.nextRetryAt = Date.now() + delayMs;
+              task.error = (taskErr as Error).message || 'AI error';
+
+              this.completedTaskIds.delete(task.id);
+              this.completedTaskIds.delete(task.messageId);
+
+              if (delayMs <= this.inlineWaitThresholdMs) {
+                console.log(
+                  `[EmailProcessingQueue] Inline AI backoff retry ${task.aiRetries}/${this.aiRetryDelaysMs.length} (${delayMs}ms) for ${task.messageId}`
+                );
+                await new Promise((r) => setTimeout(r, delayMs));
+                companyQueue.push(task);
+                companyQueue.sort(compareEmailChronology);
+                this.activeTasks.set(companyId, null);
+                continue;
+              }
+
+              // Serverless safe deferred backoff: persist nextRetryAt without blocking 60s request limit
+              console.log(
+                `[EmailProcessingQueue] Deferring AI retry ${task.aiRetries}/${this.aiRetryDelaysMs.length} by ${Math.round(delayMs / 1000)}s until ${new Date(task.nextRetryAt).toISOString()} for ${task.messageId}`
+              );
+              this.activeTasks.set(companyId, null);
+              task.status = 'queued';
+              task.workerId = undefined;
+              result = {
+                success: false,
+                status: 'error',
+                errorCategory: 'EMAIL_PROVIDER_ERROR',
+                errorMessage: `AI retry ${task.aiRetries}/${this.aiRetryDelaysMs.length} scheduled for ${new Date(task.nextRetryAt).toISOString()}: ${task.error}`,
+                companyId,
+                replySent: false,
+              };
+
+              const resolver = this.localResolvers.get(task.id);
+              if (resolver) {
+                this.localResolvers.delete(task.id);
+                this.customProviders.delete(task.id);
+                resolver.resolve(result);
+              }
+
+              this.enqueueDbWrite(companyId, () =>
+                this.persistTaskToDatabase(companyId, { ...task, status: 'queued' }, true)
+              );
+              continue;
+            }
+          }
+
+          // 2. Non-AI bounded transient retry logic (DB/connection glitches)
+          if (!isAiError && !isNonRetryableAiConfigErr && task.retries < task.maxRetries && this.isRetryableError(taskErr)) {
             task.retries++;
             console.log(
               `[EmailProcessingQueue] Retrying email ${task.messageId} for company ${companyId} (attempt ${task.retries}/${task.maxRetries})`
             );
-            // Allow retry of this task
             this.completedTaskIds.delete(task.id);
             this.completedTaskIds.delete(task.messageId);
             companyQueue.push(task);
@@ -362,15 +482,43 @@ export class EmailProcessingQueue {
             continue;
           }
 
-          // Unrecoverable error or retries exhausted: mark failed and resolve cleanly so queue NEVER stalls
+          // 3. Retries exhausted (or non-retryable AI failure)
           this.activeTasks.set(companyId, null);
-          result = {
-            success: false,
-            status: 'error',
-            errorCategory: 'EMAIL_PROVIDER_ERROR',
-            errorMessage: (taskErr as Error).message || 'Processing failed after retries',
-            companyId,
-          };
+          const errorMessage = (taskErr as Error).message || 'Processing failed after retries';
+          const exhaustedAiFailure = isAiError || Boolean(task.isAiFailure) || taskErr instanceof EmailReplyGenerationError;
+
+          if (exhaustedAiFailure) {
+            const gmailMsgId = (task.inbound.metadata?.gmailMessageId as string) || task.messageId;
+            const gmailThreadId = task.inbound.metadata?.gmailThreadId as string | undefined;
+            const { recordNeedsOwnerAttentionInboundEmail } = await import('./emailInboundService');
+            const recorded = await recordNeedsOwnerAttentionInboundEmail({
+              companyId,
+              inbound: task.inbound,
+              gmailMsgId,
+              rawMsgId: task.inbound.messageId || gmailMsgId,
+              gmailThreadId,
+              receivedEpochMs: task.receivedTimestamp,
+              reason: errorMessage,
+            }).catch(() => null);
+
+            result = {
+              success: false,
+              status: 'needs_owner_attention',
+              errorCategory: 'AI_UNAVAILABLE',
+              errorMessage,
+              leadId: recorded?.leadId,
+              companyId,
+              replySent: false,
+            };
+          } else {
+            result = {
+              success: false,
+              status: 'error',
+              errorCategory: 'EMAIL_PROVIDER_ERROR',
+              errorMessage,
+              companyId,
+            };
+          }
 
           const resolver = this.localResolvers.get(task.id);
           if (resolver) {
@@ -380,7 +528,7 @@ export class EmailProcessingQueue {
           }
 
           this.enqueueDbWrite(companyId, () =>
-            this.failTaskInDatabase(companyId, task.id, result, (taskErr as Error).message)
+            this.failTaskInDatabase(companyId, task.id, result, errorMessage)
           );
         }
       }
@@ -580,7 +728,11 @@ export class EmailProcessingQueue {
   /**
    * Persists a newly enqueued task to PostgreSQL for durability across serverless instances.
    */
-  async persistTaskToDatabase(companyId: string, task: DurableQueueTask): Promise<void> {
+  async persistTaskToDatabase(
+    companyId: string,
+    task: DurableQueueTask,
+    allowRetryUpdate = false
+  ): Promise<void> {
     try {
       const conn = await this.ensureConnection(companyId);
       if (!conn) return;
@@ -594,10 +746,11 @@ export class EmailProcessingQueue {
         (t) => t.status === 'queued' || t.status === 'processing' || now - t.enqueuedAt < 300_000
       );
 
-      const existingIdx = existingQueue.findIndex((t) => t.id === task.id || t.messageId === task.messageId);
+      const existingIdx = existingQueue.findIndex(
+        (t) => t.id === task.id || (allowRetryUpdate && t.messageId === task.messageId)
+      );
       if (existingIdx >= 0) {
-        // If already completed or failed, do not revert to queued
-        if (existingQueue[existingIdx].status === 'completed' || existingQueue[existingIdx].status === 'failed') {
+        if (!allowRetryUpdate && (existingQueue[existingIdx].status === 'completed' || existingQueue[existingIdx].status === 'failed')) {
           return;
         }
         existingQueue[existingIdx] = task;
@@ -642,9 +795,13 @@ export class EmailProcessingQueue {
         if (t.status === 'completed' || t.status === 'failed') return false;
         // If already completed or being processed locally by this worker, do not reload
         if (this.completedTaskIds.has(t.id) || this.completedTaskIds.has(t.messageId)) return false;
+        // If this queued task is ready for a deferred AI retry (nextRetryAt <= now), allow loading even on same warm worker
+        if (t.status === 'queued' && t.nextRetryAt && now >= t.nextRetryAt) return true;
         // If enqueued by this same active worker, it is already handled in memory
         if (t.workerId === this.workerId) return false;
-        if (t.status === 'queued') return true;
+        if (t.status === 'queued') {
+          return !t.nextRetryAt || now >= t.nextRetryAt;
+        }
         if (t.status === 'processing' && now - (t.lockedAt || 0) > 60_000) return true;
         return false;
       });
@@ -863,6 +1020,27 @@ export class EmailProcessingQueue {
     if (typeof (safetyTimeout as unknown as { unref?: () => void }).unref === 'function') {
       (safetyTimeout as unknown as { unref: () => void }).unref();
     }
+  }
+
+  private isAiRetryableError(err: unknown): boolean {
+    if (err instanceof EmailReplyGenerationError) {
+      return err.retryable;
+    }
+    const msg = (err as Error)?.message?.toLowerCase() || '';
+    return (
+      msg.includes('ai_api') ||
+      msg.includes('ai call') ||
+      msg.includes('gemini') ||
+      msg.includes('validation_exhausted') ||
+      msg.includes('overloaded') ||
+      msg.includes('rate limit') ||
+      msg.includes('quota') ||
+      msg.includes('429') ||
+      msg.includes('503') ||
+      msg.includes('timeout') ||
+      msg.includes('simulateaierror') ||
+      msg.includes('simulated response generation error')
+    );
   }
 
   /**

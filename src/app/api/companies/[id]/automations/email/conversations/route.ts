@@ -42,7 +42,14 @@ export interface EmailConversationThread {
   lastReplySnippet: string | null;
   receivedAt: string;
   lastActivityAt: string;
-  status: 'replied' | 'outbound_paused' | 'send_failed' | 'no_reply_needed' | 'received';
+  status:
+    | 'replied'
+    | 'outbound_paused'
+    | 'send_failed'
+    | 'needs_owner_attention'
+    | 'no_reply_needed'
+    | 'received';
+  failureReason?: string;
   humanEscalationRequested?: boolean;
   messages: EmailConversationMessageItem[];
 }
@@ -130,6 +137,7 @@ export async function GET(request: NextRequest, context: RouteContext) {
         seenMessageKeys: Set<string>;
         messages: EmailConversationMessageItem[];
         lastRawStatus?: string;
+        lastFailureReason?: string;
         firstReceivedAt?: string;
         lastActivityAt: string;
         humanEscalationRequested?: boolean;
@@ -249,6 +257,9 @@ export async function GET(request: NextRequest, context: RouteContext) {
       if (itemStatus) {
         thread.lastRawStatus = itemStatus;
       }
+      if (typeof snap.failureReason === 'string' && snap.failureReason.trim()) {
+        thread.lastFailureReason = snap.failureReason.trim();
+      }
 
       if (new Date(receivedTs).getTime() >= new Date(thread.lastActivityAt).getTime()) {
         thread.lastActivityAt = receivedTs;
@@ -303,6 +314,8 @@ export async function GET(request: NextRequest, context: RouteContext) {
         status = 'replied';
       } else if (t.lastRawStatus === 'outbound_paused') {
         status = 'outbound_paused';
+      } else if (t.lastRawStatus === 'needs_owner_attention') {
+        status = 'needs_owner_attention';
       } else if (t.lastRawStatus === 'error' || t.lastRawStatus === 'failed' || t.lastRawStatus === 'send_failed') {
         status = 'send_failed';
       } else if (
@@ -331,6 +344,7 @@ export async function GET(request: NextRequest, context: RouteContext) {
         receivedAt: t.firstReceivedAt || t.messages[0]?.timestamp || t.lastActivityAt,
         lastActivityAt: t.lastActivityAt,
         status,
+        failureReason: status === 'needs_owner_attention' ? t.lastFailureReason : undefined,
         humanEscalationRequested: t.humanEscalationRequested,
         messages: t.messages,
       };

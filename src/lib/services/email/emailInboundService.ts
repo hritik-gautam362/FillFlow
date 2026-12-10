@@ -6,7 +6,10 @@ import {
   WeeklyBusinessHours,
 } from '@/lib/services/companyService';
 import { ProcessDiscoveryMessageResult } from '@/lib/services/aiDiscoveryService';
-import { generateSimpleCompanyEmailReply } from './simpleEmailResponderService';
+import {
+  generateSimpleCompanyEmailReply,
+  EmailReplyGenerationError,
+} from './simpleEmailResponderService';
 import { createChatMessage } from '@/lib/services/chatService';
 import { requireAutomationAccess, AutomationType } from '@/lib/services/automationAccessService';
 import {
@@ -118,7 +121,7 @@ export async function claimProcessedInboundEmail(
 export async function markProcessedInboundEmailStatus(
   companyId: string,
   gmailMessageId: string,
-  status: 'replied' | 'skipped_ad' | 'no_reply_needed' | 'outbound_paused' | 'failed'
+  status: 'replied' | 'skipped_ad' | 'no_reply_needed' | 'outbound_paused' | 'failed' | 'needs_owner_attention'
 ): Promise<void> {
   await prisma.processedInboundEmail.update({
     where: {
@@ -129,6 +132,39 @@ export async function markProcessedInboundEmailStatus(
     },
     data: { status },
   });
+}
+
+async function resolveOrCreateEmailLead(params: {
+  companyId: string;
+  inbound: ParsedInboundEmail;
+  leadByThread?: { id: string; companyId: string; email: string; clientName?: string } | null;
+}) {
+  const { companyId, inbound, leadByThread } = params;
+  const senderAddr = extractEmailAddress(inbound.sender);
+
+  let existingLead = leadByThread || null;
+  if (!existingLead) {
+    existingLead = await prisma.lead.findFirst({
+      where: {
+        companyId,
+        OR: [{ email: inbound.sender }, { email: senderAddr }],
+      },
+      orderBy: { lastActive: 'desc' },
+    });
+  }
+  if (!existingLead) {
+    existingLead = await createLead({
+      companyId,
+      clientName: inbound.senderName || senderAddr.split('@')[0] || 'Email Client',
+      companyName: 'Client Project Co',
+      email: senderAddr,
+      phone: '',
+      channel: ChannelSource.email,
+      status: LeadStatus.new,
+      qualificationScore: 0,
+    });
+  }
+  return { lead: existingLead, senderAddr };
 }
 
 /**
@@ -172,30 +208,11 @@ export async function recordTerminalNoReplyInboundEmail(params: {
       receivedEpochMs && receivedEpochMs > 1_000_000_000_000
         ? new Date(receivedEpochMs).toISOString()
         : new Date().toISOString();
-    const senderAddr = extractEmailAddress(inbound.sender);
-
-    let existingLead = leadByThread || null;
-    if (!existingLead) {
-      existingLead = await prisma.lead.findFirst({
-        where: {
-          companyId,
-          OR: [{ email: inbound.sender }, { email: senderAddr }],
-        },
-        orderBy: { lastActive: 'desc' },
-      });
-    }
-    if (!existingLead) {
-      existingLead = await createLead({
-        companyId,
-        clientName: inbound.senderName || senderAddr.split('@')[0] || 'Email Client',
-        companyName: 'Client Project Co',
-        email: senderAddr,
-        phone: '',
-        channel: ChannelSource.email,
-        status: LeadStatus.new,
-        qualificationScore: 0,
-      });
-    }
+    const { lead: existingLead, senderAddr } = await resolveOrCreateEmailLead({
+      companyId,
+      inbound,
+      leadByThread,
+    });
 
     const alreadySaved = await prisma.chatMessage.findFirst({
       where: {
@@ -240,6 +257,115 @@ export async function recordTerminalNoReplyInboundEmail(params: {
     await releaseProcessingInboundEmailOnPreSendFailure(companyId, gmailMsgId).catch(() => {});
     throw err;
   }
+}
+
+/**
+ * Records an inbound email in Conversations with status 'needs_owner_attention'
+ * when AI generation/validation fails after retries or AI_API_KEY is missing.
+ * Never creates a fake/generic outbound agent reply.
+ */
+export async function recordNeedsOwnerAttentionInboundEmail(params: {
+  companyId: string;
+  inbound: ParsedInboundEmail;
+  gmailMsgId: string;
+  rawMsgId: string;
+  gmailThreadId?: string;
+  receivedEpochMs?: number | null;
+  leadByThread?: { id: string; companyId: string; email: string; clientName?: string } | null;
+  reason: string;
+}): Promise<{ leadId: string }> {
+  const {
+    companyId,
+    inbound,
+    gmailMsgId,
+    rawMsgId,
+    gmailThreadId,
+    receivedEpochMs,
+    leadByThread,
+    reason,
+  } = params;
+
+  const receivedAtIso =
+    receivedEpochMs && receivedEpochMs > 1_000_000_000_000
+      ? new Date(receivedEpochMs).toISOString()
+      : new Date().toISOString();
+
+  const { lead: existingLead, senderAddr } = await resolveOrCreateEmailLead({
+    companyId,
+    inbound,
+    leadByThread,
+  });
+
+  const alreadySaved = await prisma.chatMessage.findFirst({
+    where: {
+      leadId: existingLead.id,
+      sender: MessageSender.client,
+      OR: [
+        { extractedDataSnapshot: { path: ['gmailMessageId'], equals: gmailMsgId } },
+        { extractedDataSnapshot: { path: ['emailMessageId'], equals: rawMsgId } },
+      ],
+    },
+    select: { id: true, extractedDataSnapshot: true },
+  });
+
+  if (alreadySaved) {
+    const prevSnap = (alreadySaved.extractedDataSnapshot as Record<string, unknown>) || {};
+    await prisma.chatMessage.update({
+      where: { id: alreadySaved.id },
+      data: {
+        extractedDataSnapshot: {
+          ...prevSnap,
+          status: 'needs_owner_attention',
+          failureReason: reason,
+          updatedAt: new Date().toISOString(),
+        } as unknown as Prisma.InputJsonValue,
+      },
+    });
+  } else {
+    await createChatMessage(
+      {
+        leadId: existingLead.id,
+        sender: MessageSender.client,
+        text: inbound.text.trim() || inbound.subject || '(No Content)',
+        extractedDataSnapshot: {
+          channel: 'email',
+          gmailMessageId: gmailMsgId,
+          emailMessageId: rawMsgId,
+          gmailThreadId: gmailThreadId || null,
+          subject: inbound.subject,
+          sender: inbound.sender,
+          senderEmail: senderAddr,
+          senderName: inbound.senderName || existingLead.clientName || null,
+          recipient: inbound.recipient || '',
+          receivedAt: receivedAtIso,
+          status: 'needs_owner_attention',
+          failureReason: reason,
+        } as unknown as Prisma.InputJsonValue,
+      },
+      companyId
+    );
+  }
+
+  await prisma.processedInboundEmail.upsert({
+    where: {
+      companyId_gmailMessageId: {
+        companyId,
+        gmailMessageId: gmailMsgId,
+      },
+    },
+    create: {
+      companyId,
+      gmailMessageId: gmailMsgId,
+      threadId: gmailThreadId || null,
+      status: 'needs_owner_attention',
+    },
+    update: {
+      status: 'needs_owner_attention',
+      ...(gmailThreadId ? { threadId: gmailThreadId } : {}),
+    },
+  });
+
+  return { leadId: existingLead.id };
 }
 
 /**
@@ -333,6 +459,7 @@ export interface ProcessInboundEmailResult {
     | 'invalid_internal_date'
     | 'connection_cutoff_unknown'
     | 'needs_review'
+    | 'needs_owner_attention'
     | 'automation_disabled'
     | 'quota_locked'
     | 'connection_not_configured'
@@ -357,7 +484,8 @@ export interface ProcessInboundEmailResult {
     | 'EMAIL_CONNECTION_CUTOFF_UNKNOWN'
     | 'QUOTA_EXCEEDED'
     | 'EMAIL_CONNECTION_NOT_CONFIGURED'
-    | 'EMAIL_SEND_FAILED';
+    | 'EMAIL_SEND_FAILED'
+    | 'AI_UNAVAILABLE';
   errorMessage?: string;
   leadId?: string;
   companyId?: string;
@@ -428,7 +556,7 @@ export function logEmailBatchStatus(params: {
   quota: 'reserved' | 'skipped' | 'released' | 'committed';
   ai: 'success' | 'failed' | 'skipped';
   send: 'success' | 'failed' | 'skipped';
-  final: 'PROCESSED_AND_REPLIED' | 'HOLDING_RESPONSE_SENT' | 'NEEDS_APPROVAL' | 'FAILED_TO_SEND' | 'SKIPPED' | 'QUOTA_LOCKED' | 'ERROR';
+  final: 'PROCESSED_AND_REPLIED' | 'HOLDING_RESPONSE_SENT' | 'NEEDS_APPROVAL' | 'FAILED_TO_SEND' | 'SKIPPED' | 'QUOTA_LOCKED' | 'ERROR' | 'NEEDS_OWNER_ATTENTION';
 }): void {
   console.log(
     `[EmailBatch]\nmessage=${params.message}${params.thread ? `\nthread=${params.thread}` : ''}\nclassification=${params.classification}\nquota=${params.quota}\nai=${params.ai}\nsend=${params.send}\nfinal=${params.final}`
@@ -2273,6 +2401,8 @@ export async function processInboundEmail(
       matchedKnowledgeIds,
       usedAiWordingPolish: usedAiPolish,
       polishFallbackReason: simpleResult.polishFallbackReason || null,
+      questionBreakdown: simpleResult.questionBreakdown || null,
+      diagnosticAlerts: simpleResult.diagnosticAlerts || null,
       humanEscalationRequested: escalationRequired,
       status: 'received',
     };
@@ -2793,6 +2923,37 @@ export async function processInboundEmail(
   await releaseEmailMessageLease(companyId, gmailMsgId, lease?.leaseToken).catch(() => {});
   if (!outboundReplyAlreadyDispatched) {
     await releaseProcessingInboundEmailOnPreSendFailure(companyId, gmailMsgId).catch(() => {});
+  }
+  if (procErr instanceof EmailReplyGenerationError && !procErr.retryable && !outboundReplyAlreadyDispatched) {
+    const recorded = await recordNeedsOwnerAttentionInboundEmail({
+      companyId,
+      inbound,
+      gmailMsgId,
+      rawMsgId,
+      gmailThreadId,
+      receivedEpochMs,
+      leadByThread:
+        (leadByThread as { id: string; companyId: string; email: string; clientName?: string } | null) || null,
+      reason: procErr.message,
+    }).catch(() => null);
+    logEmailBatchStatus({
+      message: gmailMsgId,
+      thread: gmailThreadId,
+      classification: classificationType || 'UNKNOWN',
+      quota: quotaReserved ? 'released' : 'skipped',
+      ai: 'failed',
+      send: 'skipped',
+      final: 'NEEDS_OWNER_ATTENTION',
+    });
+    return {
+      success: false,
+      status: 'needs_owner_attention',
+      errorCategory: 'AI_UNAVAILABLE',
+      errorMessage: procErr.message,
+      companyId,
+      leadId: recorded?.leadId,
+      replySent: false,
+    };
   }
   logEmailBatchStatus({
     message: gmailMsgId,
