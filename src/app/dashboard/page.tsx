@@ -6,7 +6,7 @@ import { Navbar } from '@/components/layout/Navbar';
 import { Footer } from '@/components/layout/Footer';
 import { StatsOverview } from '@/components/dashboard/StatsOverview';
 import { AutomationAccessOverview } from '@/components/dashboard/AutomationAccessOverview';
-import { AiApprovalQueueSection } from '@/components/dashboard/AiApprovalQueueSection';
+import { AiGovernanceComingSoon } from '@/components/dashboard/AiGovernanceComingSoon';
 import { AiControlCenterSection } from '@/components/dashboard/AiControlCenterSection';
 import { EmailConversationsSection } from '@/components/dashboard/EmailConversationsSection';
 import { CompanyReadinessBanner } from '@/components/dashboard/CompanyReadinessBanner';
@@ -261,6 +261,11 @@ export default function DashboardPage() {
           </div>
         )}
 
+        {/* AI Governance Coming Soon Section */}
+        {company?.id && (
+          <AiGovernanceComingSoon />
+        )}
+
         {/* Dynamic Central Company Information & Email Readiness Status */}
         {company?.id && (
           <CompanyReadinessBanner
@@ -275,11 +280,6 @@ export default function DashboardPage() {
               }
             }}
           />
-        )}
-
-        {/* AI Approvals Workflow Queue Section */}
-        {company?.id && (
-          <AiApprovalQueueSection companyId={company.id} />
         )}
 
         {/* Email Automation Conversations Section (Grouped strictly by Gmail threadId) */}
@@ -333,41 +333,37 @@ export default function DashboardPage() {
               <div className="flex items-center rounded-full bg-[#070b16]/80 p-1 border border-white/10">
                 <button
                   onClick={() => setChannelFilter('all')}
-                  className={`px-3 py-1 rounded-full transition-all text-xs cursor-pointer ${
-                    channelFilter === 'all'
-                      ? 'bg-indigo-600 text-white font-medium shadow-sm'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
+                  className={`px-3 py-1 rounded-full transition-all text-xs cursor-pointer ${channelFilter === 'all'
+                    ? 'bg-indigo-600 text-white font-medium shadow-sm'
+                    : 'text-slate-400 hover:text-white'
+                    }`}
                 >
                   All
                 </button>
                 <button
                   onClick={() => setChannelFilter('whatsapp')}
-                  className={`px-3 py-1 rounded-full transition-all text-xs flex items-center gap-1.5 cursor-pointer ${
-                    channelFilter === 'whatsapp'
-                      ? 'bg-emerald-600 text-white font-medium shadow-sm'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
+                  className={`px-3 py-1 rounded-full transition-all text-xs flex items-center gap-1.5 cursor-pointer ${channelFilter === 'whatsapp'
+                    ? 'bg-emerald-600 text-white font-medium shadow-sm'
+                    : 'text-slate-400 hover:text-white'
+                    }`}
                 >
                   <MessageSquare className="h-3 w-3" /> WhatsApp
                 </button>
                 <button
                   onClick={() => setChannelFilter('web_chat')}
-                  className={`px-3 py-1 rounded-full transition-all text-xs flex items-center gap-1.5 cursor-pointer ${
-                    channelFilter === 'web_chat'
-                      ? 'bg-indigo-600 text-white font-medium shadow-sm'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
+                  className={`px-3 py-1 rounded-full transition-all text-xs flex items-center gap-1.5 cursor-pointer ${channelFilter === 'web_chat'
+                    ? 'bg-indigo-600 text-white font-medium shadow-sm'
+                    : 'text-slate-400 hover:text-white'
+                    }`}
                 >
                   <Globe className="h-3 w-3" /> Web Chat
                 </button>
                 <button
                   onClick={() => setChannelFilter('email')}
-                  className={`px-3 py-1 rounded-full transition-all text-xs flex items-center gap-1.5 cursor-pointer ${
-                    channelFilter === 'email'
-                      ? 'bg-purple-600 text-white font-medium shadow-sm'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
+                  className={`px-3 py-1 rounded-full transition-all text-xs flex items-center gap-1.5 cursor-pointer ${channelFilter === 'email'
+                    ? 'bg-purple-600 text-white font-medium shadow-sm'
+                    : 'text-slate-400 hover:text-white'
+                    }`}
                 >
                   <Mail className="h-3 w-3" /> Email
                 </button>
@@ -481,10 +477,10 @@ export default function DashboardPage() {
                               <div className="w-16 h-2 rounded-full bg-slate-800 overflow-hidden">
                                 <div
                                   className={`h-full rounded-full ${lead.qualificationScore >= 90
-                                      ? 'bg-emerald-500'
-                                      : lead.qualificationScore >= 75
-                                        ? 'bg-indigo-500'
-                                        : 'bg-amber-500'
+                                    ? 'bg-emerald-500'
+                                    : lead.qualificationScore >= 75
+                                      ? 'bg-indigo-500'
+                                      : 'bg-amber-500'
                                     }`}
                                   style={{ width: `${lead.qualificationScore}%` }}
                                 />

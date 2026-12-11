@@ -30,6 +30,7 @@ import {
   RefreshCw,
   Lightbulb,
   Pencil,
+  X,
 } from 'lucide-react';
 import { notifyCompanyReadinessUpdated } from '@/components/dashboard/CompanyReadinessBanner';
 import type { CompanyAutomationReadiness } from '@/lib/services/companyProfileCompletionService';
@@ -231,7 +232,13 @@ export function AiControlCenterSection({ companyId }: AiControlCenterSectionProp
   const [suggestions, setSuggestions] = React.useState<TeachAiSuggestion[]>([]);
   const [, setLoading] = React.useState(true);
   const [savingPolicy, setSavingPolicy] = React.useState(false);
-  const [activeTab, setActiveTab] = React.useState<'matrix' | 'knowledge' | 'teach'>('matrix');
+  const [activeTab, setActiveTab] = React.useState<'matrix' | 'knowledge' | 'teach'>('knowledge');
+  const [showMoreKnowledgeModal, setShowMoreKnowledgeModal] = React.useState(false);
+  const [expandedKnowledgeIds, setExpandedKnowledgeIds] = React.useState<Record<string, boolean>>({});
+
+  const toggleKnowledgeDescription = (id: string) => {
+    setExpandedKnowledgeIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
 
   // New Knowledge Modal state
   const [isAddKnowledgeOpen, setIsAddKnowledgeOpen] = React.useState(false);
@@ -593,7 +600,7 @@ export function AiControlCenterSection({ companyId }: AiControlCenterSectionProp
   return (
     <div className="space-y-6">
       {/* SECTION HEADER */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-slate-800">
+      <div className="hidden flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-slate-800">
         <div className="flex items-center gap-3">
           <div className="p-2.5 rounded-xl bg-gradient-to-br from-indigo-500/20 via-purple-500/10 to-transparent border border-indigo-500/30">
             <Sliders className="h-6 w-6 text-indigo-400" />
@@ -667,7 +674,7 @@ export function AiControlCenterSection({ companyId }: AiControlCenterSectionProp
       )}
 
       {/* TOP-LEVEL AI APPROVAL STATUS CARD */}
-      <Card className="p-5 border-slate-800 bg-slate-900/90 space-y-4">
+      <Card className="hidden p-5 border-slate-800 bg-slate-900/90 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <h3 className="text-sm font-semibold text-white flex items-center gap-2">
@@ -714,7 +721,7 @@ export function AiControlCenterSection({ companyId }: AiControlCenterSectionProp
       <div className="flex items-center gap-2 border-b border-slate-800 pb-2">
         <button
           onClick={() => setActiveTab('matrix')}
-          className={`flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+          className={`hidden items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
             activeTab === 'matrix'
               ? 'bg-indigo-600 text-white shadow-sm'
               : 'text-slate-400 hover:text-white hover:bg-slate-900'
@@ -975,8 +982,9 @@ export function AiControlCenterSection({ companyId }: AiControlCenterSectionProp
               </p>
             </Card>
           ) : (
+            <>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {knowledgeItems.map((item) => (
+              {knowledgeItems.slice(0, 2).map((item) => (
                 <Card
                   key={item.id}
                   className="p-4 border-slate-800 bg-slate-900/80 flex flex-col justify-between space-y-3"
@@ -1000,7 +1008,24 @@ export function AiControlCenterSection({ companyId }: AiControlCenterSectionProp
                         </Badge>
                       </div>
                     </div>
-                    <p className="text-xs text-slate-300 leading-relaxed whitespace-pre-wrap">{item.content}</p>
+                    <div>
+                      <p
+                        className={`text-xs text-slate-300 leading-relaxed whitespace-pre-wrap ${
+                          expandedKnowledgeIds[item.id] ? '' : 'line-clamp-3'
+                        }`}
+                      >
+                        {item.content}
+                      </p>
+                      {(item.content.length > 140 || item.content.includes('\n')) && (
+                        <button
+                          type="button"
+                          onClick={() => toggleKnowledgeDescription(item.id)}
+                          className="mt-1 text-[11px] font-medium text-[#BCA6FF] hover:text-[#DDD0FF] transition-colors"
+                        >
+                          {expandedKnowledgeIds[item.id] ? 'Less' : 'More'}
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   <div className="pt-2 border-t border-slate-800/80 flex items-center justify-between text-[11px] text-slate-500">
@@ -1032,6 +1057,130 @@ export function AiControlCenterSection({ companyId }: AiControlCenterSectionProp
                   </div>
                 </Card>
               ))}
+            </div>
+            {knowledgeItems.length > 2 && (
+              <div className="flex items-center justify-center pt-1">
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setShowMoreKnowledgeModal(true)}
+                  className="h-7 px-3 text-xs font-medium text-[#BCA6FF] hover:text-[#DDD0FF] hover:bg-[#6C44D9]/20 border border-[#9671F6]/30 rounded-lg transition-colors"
+                >
+                  More ({knowledgeItems.length - 2})
+                </Button>
+              </div>
+            )}
+            </>
+          )}
+
+          {showMoreKnowledgeModal && (
+            <div
+              className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/75 backdrop-blur-md"
+              onClick={() => setShowMoreKnowledgeModal(false)}
+            >
+              <div
+                className="w-full max-w-4xl max-h-[85vh] flex flex-col rounded-2xl bg-[#0c1222]/90 backdrop-blur-2xl border border-[#9671F6]/30 shadow-[0_0_40px_rgba(108,68,217,0.2)] overflow-hidden"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="p-4 sm:p-5 border-b border-[#9671F6]/20 flex items-center justify-between gap-4 bg-[#4B2E83]/20">
+                  <div className="min-w-0">
+                    <h3 className="text-base font-semibold text-[#DDD0FF] flex items-center gap-2">
+                      <BookOpen className="h-4 w-4 text-[#9671F6] shrink-0" />
+                      More Company Knowledge ({knowledgeItems.length - 2})
+                    </h3>
+                    <p className="text-xs text-[#BCA6FF]/70 mt-0.5 truncate">
+                      Showing remaining knowledge base items
+                    </p>
+                  </div>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setShowMoreKnowledgeModal(false)}
+                    aria-label="Close"
+                    className="h-8 w-8 p-0 text-[#BCA6FF] hover:text-[#DDD0FF] hover:bg-[#6C44D9]/25 rounded-lg shrink-0"
+                  >
+                    <X className="h-4 w-4" />
+                  </Button>
+                </div>
+
+                <div className="overflow-y-auto flex-1 p-4 sm:p-5">
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    {knowledgeItems.slice(2).map((item) => (
+                      <Card
+                        key={item.id}
+                        className="p-4 border-[#9671F6]/20 bg-slate-900/80 flex flex-col justify-between space-y-3"
+                      >
+                        <div className="space-y-2">
+                          <div className="flex items-start justify-between gap-2">
+                            <h4 className="text-xs font-bold text-white">{item.title}</h4>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <Badge
+                                variant="outline"
+                                className={
+                                  item.verified
+                                    ? 'text-[10px] bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
+                                    : 'text-[10px] bg-amber-500/10 text-amber-400 border-amber-500/30'
+                                }
+                              >
+                                {item.verified ? 'VERIFIED' : 'UNVERIFIED'}
+                              </Badge>
+                              <Badge variant="outline" className="text-[10px] bg-slate-800 text-slate-300 border-slate-700 capitalize">
+                                {item.category}
+                              </Badge>
+                            </div>
+                          </div>
+                          <div>
+                      <p
+                        className={`text-xs text-slate-300 leading-relaxed whitespace-pre-wrap ${
+                          expandedKnowledgeIds[item.id] ? '' : 'line-clamp-3'
+                        }`}
+                      >
+                        {item.content}
+                      </p>
+                      {(item.content.length > 140 || item.content.includes('\n')) && (
+                        <button
+                          type="button"
+                          onClick={() => toggleKnowledgeDescription(item.id)}
+                          className="mt-1 text-[11px] font-medium text-[#BCA6FF] hover:text-[#DDD0FF] transition-colors"
+                        >
+                          {expandedKnowledgeIds[item.id] ? 'Less' : 'More'}
+                        </button>
+                      )}
+                    </div>
+                        </div>
+
+                        <div className="pt-2 border-t border-slate-800/80 flex items-center justify-between text-[11px] text-slate-500">
+                          <span>Source: {item.source}</span>
+                          <div className="flex items-center gap-2">
+                            {!item.verified && (
+                              <button
+                                onClick={() => handleVerifyKnowledge(item.id)}
+                                className="text-emerald-400 hover:text-emerald-300 font-semibold"
+                              >
+                                Verify Now
+                              </button>
+                            )}
+                            <button
+                              onClick={() => handleStartEdit(item)}
+                              className="text-slate-400 hover:text-indigo-300 p-1 transition-colors"
+                              title="Edit item"
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              onClick={() => handleDeleteKnowledge(item.id)}
+                              className="text-rose-400 hover:text-rose-300 p-1"
+                              title="Delete item"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      </Card>
+                    ))}
+                  </div>
+                </div>
+              </div>
             </div>
           )}
         </div>

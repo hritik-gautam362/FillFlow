@@ -1,3 +1,6 @@
+'use client';
+
+import * as React from 'react';
 import Link from 'next/link';
 import { ArrowRight, Bot, CheckCircle2, Sparkles, FileText, FileSpreadsheet, ShieldCheck, Mail, MessageSquare } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -5,6 +8,23 @@ import { Badge } from '@/components/ui/badge';
 import { Card } from '@/components/ui/card';
 
 export function Hero() {
+  const [isAuthenticated, setIsAuthenticated] = React.useState(false);
+
+  React.useEffect(() => {
+    let active = true;
+    fetch('/api/auth/me')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json) => {
+        if (active && json?.success && json?.data?.user) {
+          setIsAuthenticated(true);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
   return (
     <section className="relative overflow-hidden pt-8 pb-16 md:pt-16 md:pb-24">
       {/* Ambient background glow mesh */}
@@ -25,7 +45,7 @@ export function Hero() {
             </div>
 
             {/* Main Headline */}
-            <h1 className="text-4xl sm:text-5xl lg:text-[54px] font-extrabold tracking-tight text-white leading-[1.12]">
+            <h1 className="text-4xl sm:text-5xl lg:text-[54px] font-extrabold tracking-tight text-white leading-[1.08]">
               Turn Messy Client Chats into{' '}
               <span className="bg-gradient-to-r from-indigo-300 via-purple-300 to-cyan-300 bg-clip-text text-transparent">
                 Structured Project Briefs
@@ -34,8 +54,9 @@ export function Hero() {
             </h1>
 
             {/* Subtitle */}
-            <p className="text-base sm:text-lg text-slate-300/90 max-w-2xl font-normal leading-relaxed">
-              Never let a prospective lead go cold. FillFlow automatically triages inbound client inquiries across Gmail & WhatsApp, extracts budget and scope with contextual AI, and routes sensitive terms for human review.
+            <p className="text-base sm:text-lg text-slate-300/90 max-w-xl font-normal leading-[1.65]">
+              Never let a prospective lead go cold. FillFlow automatically triages inbound client inquiries across Gmail & WhatsApp, extracts budget and scope with contextual AI, and routes sensitive terms for human review.{' '}
+              <span className="text-[#BCA6FF] font-medium">Powered by FillFlow AI 2.2.</span>
             </p>
 
             {/* Feature Pills Grid */}
@@ -58,23 +79,22 @@ export function Hero() {
               </div>
             </div>
 
-            {/* Primary Action Buttons (Capsule Pills) */}
-            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-4 pt-3">
-              <Link href="/signup">
-                <Button variant="pill" size="pill" className="w-full sm:w-auto flex items-center justify-center gap-2 text-sm shadow-[0_0_24px_rgba(139,92,246,0.4)]">
-                  <Sparkles className="h-4 w-4 text-purple-200" />
-                  <span>Get Started Free</span>
-                  <ArrowRight className="h-4 w-4 ml-0.5" />
-                </Button>
-              </Link>
-
-              <Link href="/dashboard">
-                <Button variant="outline" size="pill" className="w-full sm:w-auto flex items-center justify-center gap-2 border-slate-700/80 bg-[#0d1424]/80 text-slate-200 hover:bg-[#141f38] hover:text-white">
-                  <Sparkles className="h-4 w-4 text-amber-400" />
-                  <span>Explore Company Dashboard</span>
-                </Button>
-              </Link>
-            </div>
+            {/* Primary Action Button (Capsule Pill) - visible only when unauthenticated */}
+            {!isAuthenticated && (
+              <div className="flex items-center pt-3">
+                <Link href="/signup">
+                  <Button
+                    variant="pill"
+                    size="pill"
+                    className="w-full sm:w-auto flex items-center justify-center gap-2.5 text-sm font-semibold bg-gradient-to-r from-[#6C44D9] via-[#9671F6] to-[#6C44D9] text-white border border-[#BCA6FF]/40 shadow-[0_0_28px_rgba(108,68,217,0.45)] hover:shadow-[0_0_36px_rgba(150,113,246,0.6)] hover:brightness-110 transition-all"
+                  >
+                    <Sparkles className="h-4 w-4 text-[#DDD0FF]" />
+                    <span>Get Started Free</span>
+                    <ArrowRight className="h-4 w-4 ml-0.5 text-[#DDD0FF]" />
+                  </Button>
+                </Link>
+              </div>
+            )}
 
             {/* Product Capabilities Breakdown */}
             <div className="pt-4 grid grid-cols-1 sm:grid-cols-3 gap-4 border-t border-white/[0.08]">

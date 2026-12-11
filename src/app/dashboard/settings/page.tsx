@@ -298,12 +298,13 @@ export default function CompanySettingsPage() {
             <div className="p-3 rounded-2xl border border-purple-500/20 bg-purple-500/10 text-purple-400 shadow-lg shadow-purple-500/5">
               <Settings className="h-6 w-6" />
             </div>
-            <div>
-              <h1 className="text-xl sm:text-2xl font-bold text-white tracking-tight">
+            <div className="space-y-1">
+              <h1 className="text-xl sm:text-2xl font-bold text-white tracking-tight leading-snug">
                 Company & Workspace Settings
               </h1>
-              <p className="text-xs sm:text-sm text-slate-400">
-                Manage your business profile, operating schedule, and AI customer communication preferences.
+              <p className="text-xs sm:text-sm text-slate-400 leading-relaxed">
+                Manage your business profile, operating schedule, and AI customer communication preferences.{' '}
+                <span className="text-[#BCA6FF] font-medium">Powered by FillFlow AI 2.2.</span>
               </p>
             </div>
           </div>

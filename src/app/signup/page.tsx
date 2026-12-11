@@ -193,14 +193,17 @@ export default function SignupPage() {
           </div>
 
           {/* Headline */}
-          <h1 className="text-2xl xl:text-3xl font-extrabold text-white tracking-tight leading-tight">
+          <h1 className="text-2xl xl:text-3xl font-extrabold text-white tracking-tight leading-[1.15]">
             Scale your agency <br />
             with FillFlow.
           </h1>
 
           {/* Supporting Description */}
-          <p className="mt-3 text-slate-300 text-xs sm:text-sm leading-relaxed max-w-xs font-normal">
+          <p className="mt-3 text-slate-300/90 text-xs sm:text-sm leading-relaxed max-w-xs font-normal">
             Bring your clients, automated workflows, and team operations into one unified workspace.
+          </p>
+          <p className="mt-2 text-[11px] font-mono text-[#BCA6FF]">
+            Powered by FillFlow AI 2.2
           </p>
 
           {/* Highlights */}

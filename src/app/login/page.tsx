@@ -195,13 +195,13 @@ export default function LoginPage() {
           </div>
 
           {/* Headline */}
-          <h1 className="text-3xl xl:text-4xl font-extrabold text-white tracking-tight leading-tight">
+          <h1 className="text-3xl xl:text-4xl font-extrabold text-white tracking-tight leading-[1.15]">
             Streamline <br />
             your workflow.
           </h1>
 
           {/* Supporting Description */}
-          <p className="mt-4 text-slate-300 text-xs sm:text-sm leading-relaxed max-w-xs font-normal">
+          <p className="mt-4 text-slate-300/90 text-xs sm:text-sm leading-relaxed max-w-xs font-normal">
             Bring your agency&apos;s operations into one beautiful workspace.
           </p>
         </div>
@@ -209,7 +209,7 @@ export default function LoginPage() {
         {/* Bottom micro branding watermark */}
         <div className="relative z-10 flex items-center justify-between text-[11px] text-slate-400 font-mono pt-4 border-t border-white/[0.06]">
           <span>FillFlow B2B Platform</span>
-          <span>v2.4 Production</span>
+          <span className="text-[#BCA6FF]">Powered by FillFlow AI 2.2</span>
         </div>
       </div>
 

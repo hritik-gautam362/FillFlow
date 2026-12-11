@@ -1516,140 +1516,34 @@ function OnboardingWizard() {
           {/* ================= STEP 5: AI SAFETY & PERMISSIONS ================= */}
           {currentStep === 5 && (
             <div className="space-y-6">
-              <div>
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h2 className="text-xl font-bold text-white flex items-center gap-2">
-                    <ShieldCheck className="h-5 w-5 text-indigo-400" />
-                    AI Safety &amp; Permissions
-                  </h2>
-                  <Badge variant="outline" className="text-[11px] bg-amber-500/10 text-amber-300 border-amber-500/30">
-                    AI Approval — Coming Soon
+              <div className="p-6 rounded-2xl border border-[#9671F6]/30 bg-[#0c1222]/85 backdrop-blur-xl shadow-[0_0_40px_rgba(108,68,217,0.16)] space-y-4">
+                <div className="flex flex-col items-start gap-2.5">
+                  <Badge
+                    variant="outline"
+                    className="border-[#BCA6FF]/60 bg-[#6C44D9]/35 text-[#DDD0FF] text-[11px] font-bold tracking-widest uppercase px-3 py-1 shadow-[0_0_20px_rgba(150,113,246,0.35)]"
+                  >
+                    COMING SOON
                   </Badge>
+                  <h2 className="text-xl font-bold text-white flex items-center gap-2.5">
+                    <div className="p-2 rounded-xl bg-[#6C44D9]/25 border border-[#9671F6]/35">
+                      <ShieldCheck className="h-5 w-5 text-[#BCA6FF]" />
+                    </div>
+                    <span>AI Safety &amp; Permissions</span>
+                  </h2>
                 </div>
-                <p className="text-xs text-slate-400 mt-1">
-                  Automated replies currently use your verified Company Dataset and deterministic templates directly. Draft-based AI Approval review is temporarily disabled (Coming Soon).
+
+                <div className="space-y-2 pt-1">
+                  <h3 className="text-lg font-bold tracking-tight text-[#DDD0FF]">
+                    Your AI. Your Rules. Your Control.
+                  </h3>
+                  <p className="text-xs sm:text-sm text-slate-300/90 leading-relaxed max-w-2xl">
+                    We&apos;re building a smarter way to manage your AI&apos;s access, permissions and autonomy. Soon, you&apos;ll be able to define what your AI can access, how it operates and which decisions require your approval — all from one place.
+                  </p>
+                </div>
+
+                <p className="text-[11px] font-mono text-[#BCA6FF]/80 pt-1">
+                  Powered by FillFlow AI 2.2
                 </p>
-              </div>
-
-              {/* Autonomy Mode Selector */}
-              <div className="space-y-2">
-                <label className="block text-xs font-semibold uppercase tracking-wider text-slate-400">
-                  AI Autonomy Mode
-                </label>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div
-                    onClick={() => setAutonomyMode('LIMITED_ACCESS')}
-                    className={`p-4 rounded-xl border cursor-pointer transition-all ${
-                      autonomyMode === 'LIMITED_ACCESS'
-                        ? 'border-indigo-500/60 bg-indigo-500/10 ring-1 ring-indigo-500/30'
-                        : 'border-slate-800 bg-slate-950/40 hover:border-slate-700'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between mb-1">
-                      <span className="text-xs font-bold text-white">
-                        Limited Autonomy (Recommended)
-                      </span>
-                      {autonomyMode === 'LIMITED_ACCESS' && (
-                        <CheckCircle2 className="h-4 w-4 text-indigo-400" />
-                      )}
-                    </div>
-                    <p className="text-xs text-slate-400 leading-relaxed">
-                      Safe topics (company intro, services, tech stack) can auto-respond. All pricing, legal, and SLA requests trigger human review.
-                    </p>
-                  </div>
-
-                  <div
-                    onClick={() => setAutonomyMode('NO_AUTONOMOUS_ACCESS')}
-                    className={`p-4 rounded-xl border cursor-pointer transition-all ${
-                      autonomyMode === 'NO_AUTONOMOUS_ACCESS'
-                        ? 'border-indigo-500/60 bg-indigo-500/10 ring-1 ring-indigo-500/30'
-                        : 'border-slate-800 bg-slate-950/40 hover:border-slate-700'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between mb-1">
-                      <span className="text-xs font-bold text-white">
-                        Strict / Manual Review Only
-                      </span>
-                      {autonomyMode === 'NO_AUTONOMOUS_ACCESS' && (
-                        <CheckCircle2 className="h-4 w-4 text-indigo-400" />
-                      )}
-                    </div>
-                    <p className="text-xs text-slate-400 leading-relaxed">
-                      Zero automated replies. Every incoming conversation produces a draft that must be manually approved in the Approval Queue.
-                    </p>
-                  </div>
-                </div>
-              </div>
-
-              {/* Topic Permissions Overview */}
-              <div className="space-y-3 pt-2">
-                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                  Topic Guardrails & Safeguards
-                </h3>
-
-                <div className="rounded-xl border border-slate-800 bg-slate-950/60 divide-y divide-slate-800/40 text-xs">
-                  {/* Safe Topics */}
-                  <div className="p-3.5 flex items-center justify-between gap-3">
-                    <div className="space-y-0.5">
-                      <div className="flex items-center gap-2">
-                        <span className="font-semibold text-slate-200">
-                          General Information & Services
-                        </span>
-                        <Badge variant="outline" className="text-[10px] py-0 px-1.5 border-emerald-500/30 text-emerald-400">
-                          Low Risk
-                        </Badge>
-                      </div>
-                      <p className="text-slate-400">
-                        Company overview, capabilities, technologies, and team qualifications.
-                      </p>
-                    </div>
-                    <span className="text-emerald-400 font-medium shrink-0">
-                      Auto-Reply Safe
-                    </span>
-                  </div>
-
-                  {/* Commercial Topics */}
-                  <div className="p-3.5 flex items-center justify-between gap-3">
-                    <div className="space-y-0.5">
-                      <div className="flex items-center gap-2">
-                        <span className="font-semibold text-slate-200">
-                          Pricing, Discounts & Refunds
-                        </span>
-                        <Badge variant="outline" className="text-[10px] py-0 px-1.5 border-amber-500/30 text-amber-400">
-                          Commercial
-                        </Badge>
-                      </div>
-                      <p className="text-slate-400">
-                        Fee quotations, promotional discounts, and refund agreements.
-                      </p>
-                    </div>
-                    <span className="text-amber-400 font-medium shrink-0 flex items-center gap-1">
-                      <Lock className="h-3 w-3" />
-                      Requires Approval
-                    </span>
-                  </div>
-
-                  {/* Legal Topics */}
-                  <div className="p-3.5 flex items-center justify-between gap-3">
-                    <div className="space-y-0.5">
-                      <div className="flex items-center gap-2">
-                        <span className="font-semibold text-slate-200">
-                          Contracts, SLAs & Guarantees
-                        </span>
-                        <Badge variant="outline" className="text-[10px] py-0 px-1.5 border-rose-500/30 text-rose-400">
-                          High Risk
-                        </Badge>
-                      </div>
-                      <p className="text-slate-400">
-                        Formal contracts, legal liability commitments, delivery guarantees.
-                      </p>
-                    </div>
-                    <span className="text-rose-400 font-medium shrink-0 flex items-center gap-1">
-                      <Lock className="h-3 w-3" />
-                      Locked to Humans
-                    </span>
-                  </div>
-                </div>
               </div>
 
               <div className="pt-6 border-t border-slate-800 flex items-center justify-between">
@@ -2081,26 +1975,6 @@ function OnboardingWizard() {
                       <p className="font-semibold text-slate-200">Company Profile</p>
                       <p className="text-slate-400">
                         {profileName} &bull; {profileIndustry}
-                      </p>
-                    </div>
-                  </div>
-                  <Badge className="bg-emerald-500/20 text-emerald-300 border-emerald-500/30 text-[10px]">
-                    Complete
-                  </Badge>
-                </div>
-
-                {/* 2. AI Safety & Permissions */}
-                <div className="p-3.5 flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-3">
-                    <div className="h-6 w-6 rounded-full bg-emerald-500/20 text-emerald-400 flex items-center justify-center shrink-0">
-                      ✓
-                    </div>
-                    <div>
-                      <p className="font-semibold text-slate-200">AI Safety & Permissions</p>
-                      <p className="text-slate-400">
-                        {autonomyMode === 'LIMITED_ACCESS'
-                          ? 'Limited Autonomy (Safe topics auto-reply)'
-                          : 'Strict Manual Review (All messages queued)'}
                       </p>
                     </div>
                   </div>

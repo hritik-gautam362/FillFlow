@@ -72,6 +72,7 @@ export function EmailConversationsSection({ companyId }: EmailConversationsSecti
   const [loading, setLoading] = React.useState(false);
   const [search, setSearch] = React.useState('');
   const [selectedThread, setSelectedThread] = React.useState<EmailConversationThread | null>(null);
+  const [showMoreModal, setShowMoreModal] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
 
   const loadConversations = React.useCallback(async () => {
@@ -221,7 +222,7 @@ export function EmailConversationsSection({ companyId }: EmailConversationsSecti
                   </td>
                 </tr>
               ) : (
-                threads.map((thread) => (
+                threads.slice(0, 8).map((thread) => (
                   <tr
                     key={thread.threadKey}
                     onClick={() => setSelectedThread(thread)}
@@ -287,7 +288,130 @@ export function EmailConversationsSection({ companyId }: EmailConversationsSecti
             </tbody>
           </table>
         </div>
+        {threads.length > 8 && (
+          <div className="flex items-center justify-center border-t border-white/[0.08] bg-white/[0.02] py-2.5 px-4">
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setShowMoreModal(true)}
+              className="h-7 px-3 text-xs font-medium text-[#BCA6FF] hover:text-[#DDD0FF] hover:bg-[#6C44D9]/20 border border-[#9671F6]/30 rounded-lg transition-colors"
+            >
+              More ({threads.length - 8})
+            </Button>
+          </div>
+        )}
       </Card>
+
+      {showMoreModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/75 backdrop-blur-md"
+          onClick={() => setShowMoreModal(false)}
+        >
+          <div
+            className="w-full max-w-5xl max-h-[85vh] flex flex-col rounded-2xl bg-[#0c1222]/90 backdrop-blur-2xl border border-[#9671F6]/30 shadow-[0_0_40px_rgba(108,68,217,0.2)] overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="p-4 sm:p-5 border-b border-[#9671F6]/20 flex items-center justify-between gap-4 bg-[#4B2E83]/20">
+              <div className="min-w-0">
+                <h3 className="text-base font-semibold text-[#DDD0FF] flex items-center gap-2">
+                  <MessageSquare className="h-4 w-4 text-[#9671F6] shrink-0" />
+                  More Email Conversations ({threads.length - 8})
+                </h3>
+                <p className="text-xs text-[#BCA6FF]/70 mt-0.5 truncate">
+                  Showing remaining conversations
+                </p>
+              </div>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => setShowMoreModal(false)}
+                aria-label="Close"
+                className="h-8 w-8 p-0 text-[#BCA6FF] hover:text-[#DDD0FF] hover:bg-[#6C44D9]/25 rounded-lg shrink-0"
+              >
+                <X className="h-4 w-4" />
+              </Button>
+            </div>
+
+            <div className="overflow-y-auto overflow-x-auto flex-1">
+              <table className="w-full text-left text-xs">
+                <thead className="sticky top-0 bg-[#0c1222]/95 backdrop-blur-md z-10">
+                  <tr className="border-b border-[#9671F6]/20 text-[#BCA6FF]/80 font-medium">
+                    <th className="py-3 px-4">Sender &amp; Recipient</th>
+                    <th className="py-3 px-4">Email Subject &amp; Messages</th>
+                    <th className="py-3 px-4">Time</th>
+                    <th className="py-3 px-4">Status</th>
+                    <th className="py-3 px-4 text-right">Thread</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#9671F6]/10">
+                  {threads.slice(8).map((thread) => (
+                    <tr
+                      key={thread.threadKey}
+                      onClick={() => setSelectedThread(thread)}
+                      className="hover:bg-[#6C44D9]/15 transition-colors cursor-pointer"
+                    >
+                      <td className="py-3 px-4 max-w-[230px] space-y-0.5">
+                        <div className="font-semibold text-white truncate">{thread.customerName}</div>
+                        <div className="text-[11px] text-slate-400 font-mono truncate">{thread.customerEmail}</div>
+                        {thread.recipient && (
+                          <div className="text-[10px] text-slate-500 font-mono truncate">
+                            To: {thread.recipient}
+                          </div>
+                        )}
+                        {thread.humanEscalationRequested && (
+                          <Badge variant="outline" className="text-[9px] border-amber-500/30 bg-amber-950/20 text-amber-300">
+                            Human requested
+                          </Badge>
+                        )}
+                      </td>
+
+                      <td className="py-3 px-4 max-w-[360px] space-y-1">
+                        <div className="font-medium text-slate-100 truncate">{thread.subject}</div>
+                        <div className="text-[11px] text-slate-400 truncate">
+                          <span className="text-slate-500">In ({thread.incomingCount}):</span>{' '}
+                          {thread.lastIncomingSnippet || '—'}
+                        </div>
+                        {thread.lastReplySnippet && (
+                          <div className="text-[11px] text-emerald-300/90 truncate">
+                            <span className="text-emerald-500">Reply ({thread.outgoingCount}):</span>{' '}
+                            {thread.lastReplySnippet}
+                          </div>
+                        )}
+                      </td>
+
+                      <td className="py-3 px-4 whitespace-nowrap text-slate-400">
+                        <div className="flex items-center gap-1">
+                          <Clock className="h-3 w-3 text-slate-500" />
+                          {formatDate(thread.receivedAt, {
+                            month: 'short',
+                            day: 'numeric',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                        </div>
+                      </td>
+
+                      <td className="py-3 px-4 whitespace-nowrap">{getStatusBadge(thread.status)}</td>
+
+                      <td className="py-3 px-4 text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => setSelectedThread(thread)}
+                          className="h-7 px-2.5 text-xs text-[#BCA6FF] hover:text-[#DDD0FF] hover:bg-[#6C44D9]/25"
+                        >
+                          <Eye className="h-3.5 w-3.5 mr-1" />
+                          Open
+                        </Button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
 
       {selectedThread && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm">

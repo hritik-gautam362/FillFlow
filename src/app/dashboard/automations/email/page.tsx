@@ -462,8 +462,8 @@ export default function EmailAutomationPage() {
               <Mail className="h-6 w-6" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
-                <h1 className="text-xl sm:text-2xl font-bold text-white tracking-tight">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <h1 className="text-xl sm:text-2xl font-bold text-white tracking-tight leading-snug">
                   Email Automation Setup
                 </h1>
                 <Badge
@@ -477,7 +477,8 @@ export default function EmailAutomationPage() {
                 </Badge>
               </div>
               <p className="text-xs sm:text-sm text-slate-400">
-                Connect your Google Workspace / Gmail mailbox or Mailgun inbound routing for automated AI scoping.
+                Connect your Google Workspace / Gmail mailbox or Mailgun inbound routing for automated AI scoping.{' '}
+                <span className="text-[#BCA6FF] font-medium">Powered by FillFlow AI 2.2.</span>
               </p>
             </div>
           </div>

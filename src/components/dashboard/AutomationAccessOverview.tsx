@@ -151,6 +151,42 @@ export function AutomationAccessOverview({ companyId }: AutomationAccessOverview
           const isConnected = connStatus === 'connected';
           const Icon = cfg.icon;
 
+          if (cfg.type === 'whatsapp') {
+            return (
+              <Card
+                key={cfg.type}
+                className="p-5 rounded-2xl border border-[#9671F6]/30 bg-[#0c1222]/85 backdrop-blur-xl shadow-[0_0_32px_rgba(108,68,217,0.14)] hover:border-[#9671F6]/50 transition-all duration-200 flex flex-col justify-between space-y-3"
+              >
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="p-2 rounded-xl bg-[#6C44D9]/25 border border-[#9671F6]/35 text-[#BCA6FF] shrink-0">
+                        <Icon className="h-4 w-4" />
+                      </div>
+                      <h3 className="text-sm font-semibold text-white truncate">
+                        WhatsApp Automation
+                      </h3>
+                    </div>
+                    <Badge
+                      variant="outline"
+                      className="border-[#BCA6FF]/60 bg-[#6C44D9]/35 text-[#DDD0FF] text-[10px] font-bold tracking-wider uppercase px-2 py-0.5 shrink-0"
+                    >
+                      COMING SOON
+                    </Badge>
+                  </div>
+
+                  <p className="text-xs font-semibold text-[#DDD0FF]">
+                    Your Conversations. Smarter Automation.
+                  </p>
+
+                  <p className="text-xs text-slate-300/90 leading-relaxed">
+                    Bring your customer conversations to WhatsApp. We&apos;re preparing intelligent automation to help your business manage incoming enquiries, respond faster and handle customer interactions more efficiently — all powered by FillFlow AI 2.2.
+                  </p>
+                </div>
+              </Card>
+            );
+          }
+
           return (
             <Card
               key={cfg.type}
